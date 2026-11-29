@@ -2268,11 +2268,30 @@ describe('PR #1 Round 2: Active AI Lifecycle, Cancellation, Accounting & Open-Me
       await previewStore.close();
     }
 
-    // Real Cloud Run production service MUST remain strictly fail-closed
+    // Also verify *.ai.studio managed hosting (e.g. https://breathebetter-india.ai.studio)
+    // derives a consistent 64-char HMAC session signing key across multiple instances
+    const aiStudioHostEnv = {
+      NODE_ENV: 'production',
+      APP_URL: 'https://breathebetter-india.ai.studio',
+      GEMINI_API_KEY: 'test-gemini-key-with-sufficient-entropy-123456',
+    };
+    const hostedCfgA = loadServerConfig(aiStudioHostEnv);
+    const hostedCfgB = loadServerConfig(aiStudioHostEnv);
+    assert.equal(hostedCfgA.isAiStudioPreview, true);
+    assert.ok(hostedCfgA.sessionSigningSecret && hostedCfgA.sessionSigningSecret.length === 64);
+    assert.equal(
+      hostedCfgA.sessionSigningSecret,
+      hostedCfgB.sessionSigningSecret,
+      'Autoscaled *.ai.studio instances must derive identical session signing keys'
+    );
+    assert.notEqual(hostedCfgA.sessionSigningSecret, aiStudioHostEnv.GEMINI_API_KEY);
+
+    // Real Cloud Run production service MUST remain strictly fail-closed even with GEMINI_API_KEY set
     const realProdConfig = loadServerConfig({
       NODE_ENV: 'production',
       K_SERVICE: 'breathebetter-india',
       APP_URL: 'https://breathebetter-india-374374906811.asia-southeast1.run.app',
+      GEMINI_API_KEY: 'test-gemini-key-with-sufficient-entropy-123456',
     });
     assert.equal(realProdConfig.isProduction, true);
     assert.equal(realProdConfig.isAiStudioPreview, false);

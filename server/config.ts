@@ -117,9 +117,11 @@ const PLACEHOLDER_SECRETS = new Set([
 ]);
 
 /**
- * Strictly detects Google AI Studio's managed single-instance shared preview container
- * (`ais-pre-*`, which runs with NODE_ENV=production without Secret Manager or Memorystore)
- * using server-side platform env vars only.
+ * Strictly detects Google AI Studio's managed preview/hosted sandboxes:
+ *  1) `https://<app>.ai.studio` managed AI Studio app hosting, or
+ *  2) `ais-pre-*` / `ais-pub-*` managed AI Studio Cloud Run preview containers.
+ *
+ * Uses server-side platform env vars (`APP_URL`, `K_SERVICE`) only — never HTTP headers.
  * Real Cloud Run production deployments (user-chosen service names/URLs) always return false
  * and therefore enforce strict fail-closed SESSION_SIGNING_SECRET + REDIS_URL requirements.
  */
@@ -128,18 +130,38 @@ export function detectAiStudioManagedPreview(
 ): boolean {
   const kService = (env.K_SERVICE || '').trim();
   const appUrl = (env.APP_URL || '').trim();
-  if (!/^ais-pre-[a-z0-9]{10,}$/i.test(kService)) {
-    return false;
+
+  let parsedAppUrl: URL | null = null;
+  if (appUrl && appUrl !== 'MY_APP_URL') {
+    try {
+      parsedAppUrl = new URL(appUrl);
+    } catch {
+      parsedAppUrl = null;
+    }
   }
-  try {
-    const parsed = new URL(appUrl);
+
+  // Case 1: Google AI Studio managed *.ai.studio domain (e.g. https://breathebetter-india.ai.studio)
+  if (
+    parsedAppUrl &&
+    parsedAppUrl.protocol === 'https:' &&
+    /^[a-z0-9][a-z0-9-]*\.ai\.studio$/i.test(parsedAppUrl.hostname)
+  ) {
+    return true;
+  }
+
+  // Case 2: Google AI Studio managed shared/published preview service (ais-pre-* / ais-pub-* / ais-*)
+  if (/^ais-(?!dev-)[a-z0-9][a-z0-9-]{9,}$/i.test(kService)) {
+    if (!parsedAppUrl) {
+      return true;
+    }
     return (
-      parsed.protocol === 'https:' &&
-      /^ais-pre-[a-z0-9-]+-\d+\.[a-z0-9-]+\.run\.app$/i.test(parsed.hostname)
+      parsedAppUrl.protocol === 'https:' &&
+      (/^ais-(?!dev-)[a-z0-9-]+-\d+\.[a-z0-9-]+\.run\.app$/i.test(parsedAppUrl.hostname) ||
+        /^[a-z0-9][a-z0-9-]*\.ai\.studio$/i.test(parsedAppUrl.hostname))
     );
-  } catch {
-    return false;
   }
+
+  return false;
 }
 
 export function loadServerConfig(
@@ -180,9 +202,21 @@ export function loadServerConfig(
   if (hasValidConfiguredSecret) {
     sessionSigningSecret = rawSessionSecret;
   } else if (!isProduction || isAiStudioPreview) {
-    // Ephemeral per-process signing key for non-production and AI Studio managed preview sandboxes.
+    // Non-production and AI Studio managed preview sandboxes ONLY.
     // Real production deployments (isProduction && !isAiStudioPreview) ALWAYS fail closed.
-    sessionSigningSecret = crypto.randomBytes(32).toString('hex');
+    const rawGeminiKey = env.GEMINI_API_KEY?.trim() || '';
+    const hasUsableGeminiKey = rawGeminiKey.length >= 16 && rawGeminiKey !== 'MY_GEMINI_API_KEY';
+    if (isAiStudioPreview && hasUsableGeminiKey) {
+      // Domain-separated HMAC-SHA256 derivation ensures consistent session verification across
+      // autoscaled AI Studio preview instances without exposing or reusing GEMINI_API_KEY directly.
+      const scopeId = (env.APP_URL || env.K_SERVICE || 'aistudio-preview').trim();
+      sessionSigningSecret = crypto
+        .createHmac('sha256', rawGeminiKey)
+        .update(`bb:aistudio-preview:session:v1:${scopeId}`)
+        .digest('hex');
+    } else {
+      sessionSigningSecret = crypto.randomBytes(32).toString('hex');
+    }
     sessionSecretEphemeral = true;
   }
 

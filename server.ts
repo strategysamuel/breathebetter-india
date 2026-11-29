@@ -216,11 +216,20 @@ function isOriginAllowed(
       (identity?.remoteIp === '127.0.0.1' || identity?.remoteIp === '::1') &&
       isLoopbackHostHeader(host));
 
-  if (canTrustForwardedHost) {
-    const forwardedHost = extractFirstForwardedHost(req.headers['x-forwarded-host']);
-    if (forwardedHost && originHost === forwardedHost) {
-      return true;
-    }
+  const forwardedHost = extractFirstForwardedHost(req.headers['x-forwarded-host']);
+  if (canTrustForwardedHost && forwardedHost && originHost === forwardedHost) {
+    return true;
+  }
+
+  // Inside Google AI Studio's managed *.ai.studio proxy, allow exact HTTPS *.ai.studio
+  // Origin when it matches X-Forwarded-Host (even if Cloud Run's internal Host is *.run.app).
+  if (
+    config.isAiStudioPreview &&
+    parsedOrigin.protocol === 'https:' &&
+    /^[a-z0-9][a-z0-9-]*\.ai\.studio$/i.test(originHost) &&
+    forwardedHost === originHost
+  ) {
+    return true;
   }
 
   return false;
