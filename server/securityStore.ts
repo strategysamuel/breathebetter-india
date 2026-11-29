@@ -357,14 +357,23 @@ export class RedisSecurityStore implements SecurityStore {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    let quitTimer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const quitPromise = this.client.quit();
+      quitPromise.catch(() => {
+        // Prevent unhandled rejection if quit settles after timeout race
+      });
       await Promise.race([
-        this.client.quit(),
-        new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref()),
+        quitPromise,
+        new Promise<void>((resolve) => {
+          quitTimer = setTimeout(resolve, 1_500);
+          quitTimer.unref?.();
+        }),
       ]);
     } catch {
       // fallback to disconnect
     } finally {
+      if (quitTimer) clearTimeout(quitTimer);
       this.client.disconnect();
     }
   }
@@ -465,8 +474,13 @@ export class LocalAtomicSecurityStore implements SecurityStore {
     maxTrackedKeys?: number;
     nowFn?: () => number;
     allowInTest?: boolean;
+    allowInManagedPreview?: boolean;
   } = {}) {
-    if (process.env.NODE_ENV === 'production' && !options.allowInTest) {
+    if (
+      process.env.NODE_ENV === 'production' &&
+      !options.allowInTest &&
+      !options.allowInManagedPreview
+    ) {
       throw new Error(
         'LocalAtomicSecurityStore is strictly prohibited in production. Configure REDIS_URL.'
       );
@@ -550,6 +564,9 @@ export class LocalAtomicSecurityStore implements SecurityStore {
       for (const [k, v] of this.cooldowns.entries()) {
         if (v <= now) this.cooldowns.delete(k);
       }
+    }
+    if (this.cooldowns.size >= this.maxTrackedKeys) {
+      throw new SecurityStoreUnavailableError('Duplicate cooldown store capacity exhausted.');
     }
     this.cooldowns.set(params.key, now + params.ttlMs);
     return false;
@@ -687,14 +704,18 @@ export function createSecurityStore(params: {
   isProduction: boolean;
   redisUrl: string | null;
   devMaxTrackedKeys: number;
+  allowEphemeralPreviewStore?: boolean;
 }): SecurityStore {
   if (params.redisUrl) {
     return new RedisSecurityStore(params.redisUrl);
   }
-  if (params.isProduction) {
+  if (params.isProduction && !params.allowEphemeralPreviewStore) {
     return new UnavailableSecurityStore();
   }
-  return new LocalAtomicSecurityStore({ maxTrackedKeys: params.devMaxTrackedKeys });
+  return new LocalAtomicSecurityStore({
+    maxTrackedKeys: params.devMaxTrackedKeys,
+    allowInManagedPreview: Boolean(params.allowEphemeralPreviewStore),
+  });
 }
 
 export function getBudgetKeyDates(now = new Date()): {

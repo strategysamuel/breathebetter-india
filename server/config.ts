@@ -32,6 +32,8 @@ export interface BudgetConfig {
 export interface ServerSecurityConfig {
   nodeEnv: string;
   isProduction: boolean;
+  /** True ONLY inside Google AI Studio's managed ais-dev/ais-pre preview sandboxes */
+  isAiStudioPreview: boolean;
   port: number;
 
   // Proxy trust (P0-B)
@@ -114,11 +116,38 @@ const PLACEHOLDER_SECRETS = new Set([
   'dev-secret',
 ]);
 
+/**
+ * Strictly detects Google AI Studio's managed single-instance shared preview container
+ * (`ais-pre-*`, which runs with NODE_ENV=production without Secret Manager or Memorystore)
+ * using server-side platform env vars only.
+ * Real Cloud Run production deployments (user-chosen service names/URLs) always return false
+ * and therefore enforce strict fail-closed SESSION_SIGNING_SECRET + REDIS_URL requirements.
+ */
+export function detectAiStudioManagedPreview(
+  env: Record<string, string | undefined>
+): boolean {
+  const kService = (env.K_SERVICE || '').trim();
+  const appUrl = (env.APP_URL || '').trim();
+  if (!/^ais-pre-[a-z0-9]{10,}$/i.test(kService)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(appUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      /^ais-pre-[a-z0-9-]+-\d+\.[a-z0-9-]+\.run\.app$/i.test(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function loadServerConfig(
   env: Record<string, string | undefined> = process.env
 ): ServerSecurityConfig {
   const nodeEnv = (env.NODE_ENV || 'development').trim();
   const isProduction = nodeEnv === 'production';
+  const isAiStudioPreview = detectAiStudioManagedPreview(env);
 
   const port = parseBoundedInt(env.PORT, 3000, 1, 65535);
 
@@ -150,8 +179,9 @@ export function loadServerConfig(
   let sessionSecretEphemeral = false;
   if (hasValidConfiguredSecret) {
     sessionSigningSecret = rawSessionSecret;
-  } else if (!isProduction) {
-    // Non-production convenience only: never used in production (production fails closed).
+  } else if (!isProduction || isAiStudioPreview) {
+    // Ephemeral per-process signing key for non-production and AI Studio managed preview sandboxes.
+    // Real production deployments (isProduction && !isAiStudioPreview) ALWAYS fail closed.
     sessionSigningSecret = crypto.randomBytes(32).toString('hex');
     sessionSecretEphemeral = true;
   }
@@ -171,9 +201,10 @@ export function loadServerConfig(
   }
 
   const cspReportOnly = (env.CSP_REPORT_ONLY || '').trim().toLowerCase() === 'true';
-  const defaultFrameAncestors = isProduction
-    ? "'none'"
-    : "'self' https://aistudio.google.com https://*.google.com";
+  const defaultFrameAncestors =
+    isProduction && !isAiStudioPreview
+      ? "'none'"
+      : "'self' https://aistudio.google.com https://*.google.com";
   const cspFrameAncestors = env.CSP_FRAME_ANCESTORS?.trim() || defaultFrameAncestors;
 
   const keepAliveTimeoutMs = parseBoundedInt(
@@ -187,11 +218,13 @@ export function loadServerConfig(
     parseBoundedInt(env.HTTP_HEADERS_TIMEOUT_MS, 66_000, 6_000, 610_000)
   );
   const requestTimeoutMs = parseBoundedInt(env.HTTP_REQUEST_TIMEOUT_MS, 35_000, 10_000, 120_000);
-  const shutdownGraceMs = parseBoundedInt(env.SHUTDOWN_GRACE_MS, 30_000, 5_000, 120_000);
+  // Default 7.5s fits inside Cloud Run's 10s SIGTERM window with headroom for store close and exit.
+  const shutdownGraceMs = parseBoundedInt(env.SHUTDOWN_GRACE_MS, 7_500, 500, 120_000);
 
   return {
     nodeEnv,
     isProduction,
+    isAiStudioPreview,
     port,
     proxyTrustMode,
     trustedProxyCidrs,

@@ -38,11 +38,51 @@ interface CacheEntry {
   expiresAtMs: number;
 }
 
+function createCallerAbortError(): Error {
+  return Object.assign(new Error('Open-Meteo request cancelled by caller.'), {
+    name: 'AbortError',
+  });
+}
+
+/**
+ * Awaits a shared promise while allowing an individual caller to stop waiting via its own
+ * AbortSignal WITHOUT aborting the underlying shared upstream operation.
+ * Always cleans up its abort listener on settlement.
+ */
+function awaitWithCallerSignal<T>(sharedPromise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return sharedPromise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(createCallerAbortError());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createCallerAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    sharedPromise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Bounded LRU + TTL server-side Open-Meteo cache with single-flight stampede protection.
  * - Normalizes coordinates to a ~1.1km grid (2 decimal places) matching Open-Meteo CAMS resolution.
  * - Never caches upstream HTTP errors, timeouts, network failures, or malformed responses.
  * - Preserves original measurement & fetch timestamps and CPCB methodology attribution.
+ * - Isolates per-caller cancellation from the shared upstream fetch (which maintains its own timeout).
+ * - Cleans up active upstream controllers on clear() without leaving unhandled rejections.
  */
 export class OpenMeteoCache {
   private readonly ttlMs: number;
@@ -52,6 +92,8 @@ export class OpenMeteoCache {
   private readonly nowFn: () => number;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, Promise<CacheEntry>>();
+  private readonly activeUpstreamControllers = new Set<AbortController>();
+  private generation = 0;
 
   constructor(options: OpenMeteoCacheOptions) {
     this.ttlMs = Math.max(1_000, options.ttlMs);
@@ -70,8 +112,17 @@ export class OpenMeteoCache {
   }
 
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
     this.inFlight.clear();
+    for (const controller of this.activeUpstreamControllers) {
+      try {
+        controller.abort(new Error('OpenMeteoCache cleared during shutdown'));
+      } catch {
+        // ignore abort errors during teardown
+      }
+    }
+    this.activeUpstreamControllers.clear();
   }
 
   private pruneExpired(now: number): void {
@@ -112,7 +163,12 @@ export class OpenMeteoCache {
     lat: number;
     lon: number;
     cityLabel: string;
+    signal?: AbortSignal;
   }): Promise<OpenMeteoCacheResult> {
+    if (params.signal?.aborted) {
+      throw createCallerAbortError();
+    }
+
     const key = OpenMeteoCache.buildCacheKey(params.lat, params.lon);
     const now = this.nowFn();
 
@@ -137,18 +193,30 @@ export class OpenMeteoCache {
     const joinedExisting = pending !== undefined;
 
     if (!pending) {
-      pending = this.fetchAndNormalize(params.lat, params.lon, params.cityLabel)
+      const fetchGen = this.generation;
+      const sharedFlight = this.fetchAndNormalize(params.lat, params.lon, params.cityLabel)
         .then((entry) => {
-          this.put(key, entry, this.nowFn());
+          // Only populate cache if clear() has not invalidated this generation
+          if (this.generation === fetchGen) {
+            this.put(key, entry, this.nowFn());
+          }
           return entry;
         })
         .finally(() => {
-          this.inFlight.delete(key);
+          if (this.inFlight.get(key) === sharedFlight) {
+            this.inFlight.delete(key);
+          }
         });
+
+      // Attach a noop rejection handler on a detached branch so that if all callers cancel
+      // or clear() aborts the shared fetch during shutdown, Node never emits an unhandledRejection.
+      sharedFlight.catch(() => {});
+
+      pending = sharedFlight;
       this.inFlight.set(key, pending);
     }
 
-    const entry = await pending;
+    const entry = await awaitWithCallerSignal(pending, params.signal);
     const afterNow = this.nowFn();
     return {
       data: this.withLocationLabel(entry.normalized, params.cityLabel),
@@ -177,7 +245,9 @@ export class OpenMeteoCache {
 
     const upstreamUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${params.toString()}`;
     const controller = new AbortController();
+    this.activeUpstreamControllers.add(controller);
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+    timeoutId.unref?.();
 
     try {
       const upstreamRes = await this.fetchFn(upstreamUrl, {
@@ -231,6 +301,7 @@ export class OpenMeteoCache {
       );
     } finally {
       clearTimeout(timeoutId);
+      this.activeUpstreamControllers.delete(controller);
     }
   }
 }

@@ -341,8 +341,9 @@ export async function buildAuthoritativeAiContext(params: {
   input: ValidatedAiRequestInput;
   openMeteoCache: OpenMeteoCache;
   maxInputChars: number;
+  signal?: AbortSignal;
 }): Promise<AuthoritativeAiContext> {
-  const { input, openMeteoCache, maxInputChars } = params;
+  const { input, openMeteoCache, maxInputChars, signal } = params;
 
   const air: NormalizedAirQuality = input.isDemoData
     ? buildExplicitDemoAirQuality(input.locationName, input.latitude, input.longitude)
@@ -351,6 +352,7 @@ export async function buildAuthoritativeAiContext(params: {
           lat: input.latitude,
           lon: input.longitude,
           cityLabel: input.locationName,
+          signal,
         })
       ).data;
 

@@ -54,13 +54,21 @@ export interface GeminiTextClient {
   };
 }
 
+export type ServerSecurityConfigOverrides = Partial<
+  Omit<ServerSecurityConfig, 'budget' | 'rateLimits'>
+> & {
+  budget?: Partial<ServerSecurityConfig['budget']>;
+  rateLimits?: Partial<ServerSecurityConfig['rateLimits']>;
+};
+
 export interface CreateAppOptions {
-  config?: Partial<ServerSecurityConfig>;
+  config?: ServerSecurityConfigOverrides;
   securityStore?: SecurityStore;
   openMeteoCache?: OpenMeteoCache;
   fetchFn?: typeof fetch;
   getGeminiClientFn?: () => GeminiTextClient | null;
   isShuttingDownFn?: () => boolean;
+  shutdownSignal?: AbortSignal;
   distIndexExists?: boolean;
   nowFn?: () => number;
 }
@@ -70,6 +78,8 @@ export interface CreatedAppBundle {
   config: ServerSecurityConfig;
   securityStore: SecurityStore;
   openMeteoCache: OpenMeteoCache;
+  activeAiOperations: ReadonlySet<Promise<void>>;
+  drainActiveAiOperations: () => Promise<void>;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -91,7 +101,7 @@ function createRequestId(): string {
   return `req_${crypto.randomBytes(6).toString('hex')}`;
 }
 
-function mergeConfig(overrides?: Partial<ServerSecurityConfig>): ServerSecurityConfig {
+function mergeConfig(overrides?: ServerSecurityConfigOverrides): ServerSecurityConfig {
   const base = loadServerConfig();
   if (!overrides) return base;
   return {
@@ -199,10 +209,10 @@ function isOriginAllowed(
   }
 
   // Behind a verified reverse proxy (CIDR-trusted in prod, or local loopback Nginx rewriting
-  // Host to localhost:3000 in non-production dev/preview), check X-Forwarded-Host.
+  // Host to localhost:3000 in non-production / AI Studio preview), check X-Forwarded-Host.
   const canTrustForwardedHost =
     Boolean(identity?.trustedProxyUsed) ||
-    (!config.isProduction &&
+    ((!config.isProduction || config.isAiStudioPreview) &&
       (identity?.remoteIp === '127.0.0.1' || identity?.remoteIp === '::1') &&
       isLoopbackHostHeader(host));
 
@@ -338,14 +348,14 @@ function classifyGeminiError(err: unknown): ClassifiedGeminiError {
     };
   }
 
+  // Explicit upstream unavailability (503 / UNAVAILABLE / overloaded). Ambiguous transport
+  // errors (500/502/ECONNRESET/ETIMEDOUT/fetch failed) intentionally fall through to
+  // GEMINI_UPSTREAM_ERROR (502) so we never auto-dispatch a second billable attempt on them.
   if (
-    (parsedStatus !== undefined && parsedStatus >= 500) ||
+    parsedStatus === 503 ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
-    lower.includes('overloaded') ||
-    lower.includes('fetch failed') ||
-    lower.includes('econnreset') ||
-    lower.includes('etimedout')
+    lower.includes('overloaded')
   ) {
     return {
       httpStatus: 503,
@@ -367,51 +377,158 @@ function classifyGeminiError(err: unknown): ClassifiedGeminiError {
   };
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+function sleepWithSignals(ms: number, signals: AbortSignal[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
-      return;
+    for (const sig of signals) {
+      if (sig.aborted) {
+        reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+        return;
+      }
     }
+
+    const cleanup = () => {
+      for (const sig of signals) {
+        sig.removeEventListener('abort', onAbort);
+      }
+    };
+
     const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
+      cleanup();
       resolve();
     }, ms);
+    timer.unref?.();
+
     const onAbort = () => {
       clearTimeout(timer);
+      cleanup();
       reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+
+    for (const sig of signals) {
+      sig.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
-async function runAttemptWithTimeout<T>(
-  timeoutMs: number,
-  parentSignal: AbortSignal,
-  task: (attemptSignal: AbortSignal) => Promise<T>
-): Promise<T> {
-  const attemptController = new AbortController();
-  const onParentAbort = () => attemptController.abort();
-  if (parentSignal.aborted) {
-    throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+function waitWithDeadline(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  if (timeoutMs <= 0) {
+    return Promise.resolve(false);
   }
-  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    // Keep this shutdown deadline timer ref'd until cleared so Node cannot exit the event loop
+    // prematurely after HTTP sockets close before cache/store teardown finishes.
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, timeoutMs);
+
+    promise.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      }
+    );
+  });
+}
+
+/**
+ * Runs a single upstream Gemini attempt with a bounded attempt timeout and explicit cancellation
+ * propagation from both deadline and caller/shutdown AbortSignals.
+ *
+ * Important: `Promise.race` does NOT cancel an underlying operation that ignores `attemptSignal`.
+ * We explicitly abort `attemptController`, attach a noop `.catch()` to the detached `taskPromise`
+ * to guarantee zero unhandled rejections if it settles late, and clean up timers and listeners
+ * in every completion path.
+ */
+async function runAttemptWithTimeout<T>(params: {
+  timeoutMs: number;
+  deadlineSignal: AbortSignal;
+  cancelSignal: AbortSignal;
+  task: (attemptSignal: AbortSignal) => Promise<T>;
+}): Promise<T> {
+  const { timeoutMs, deadlineSignal, cancelSignal, task } = params;
+  const attemptController = new AbortController();
+
+  if (cancelSignal.aborted) {
+    attemptController.abort(cancelSignal.reason);
+    throw Object.assign(new Error('Request cancelled'), {
+      name: 'AbortError',
+      isCancelled: true,
+    });
+  }
+  if (deadlineSignal.aborted) {
+    attemptController.abort(deadlineSignal.reason);
+    throw Object.assign(new Error('Request deadline exceeded'), {
+      name: 'AbortError',
+      isTimeout: true,
+    });
+  }
+
+  const onDeadlineAbort = () => {
+    attemptController.abort(deadlineSignal.reason ?? new Error('Request deadline exceeded'));
+  };
+  const onCancelAbort = () => {
+    attemptController.abort(cancelSignal.reason ?? new Error('Request cancelled'));
+  };
+
+  deadlineSignal.addEventListener('abort', onDeadlineAbort, { once: true });
+  cancelSignal.addEventListener('abort', onCancelAbort, { once: true });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      attemptController.abort();
+      timedOut = true;
+      attemptController.abort(new Error(`Attempt timed out after ${timeoutMs}ms`));
       reject(
-        Object.assign(new Error(`Attempt timed out after ${timeoutMs}ms`), { name: 'AbortError' })
+        Object.assign(new Error(`Attempt timed out after ${timeoutMs}ms`), {
+          name: 'AbortError',
+          isTimeout: true,
+        })
       );
     }, timeoutMs);
+    timer.unref?.();
   });
 
+  let taskPromise: Promise<T>;
   try {
-    return await Promise.race([task(attemptController.signal), timeoutPromise]);
+    taskPromise = Promise.resolve(task(attemptController.signal));
+  } catch (syncErr) {
+    if (timer) clearTimeout(timer);
+    deadlineSignal.removeEventListener('abort', onDeadlineAbort);
+    cancelSignal.removeEventListener('abort', onCancelAbort);
+    throw syncErr;
+  }
+
+  // Detach a safe rejection sink so a late rejection from an unresponsive upstream never
+  // triggers an unhandledRejection after timeoutPromise settles the race.
+  taskPromise.catch(() => {});
+
+  try {
+    return await Promise.race([taskPromise, timeoutPromise]);
+  } catch (err) {
+    if (timedOut && err && typeof err === 'object') {
+      (err as { isTimeout?: boolean }).isTimeout = true;
+    }
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
-    parentSignal.removeEventListener('abort', onParentAbort);
+    deadlineSignal.removeEventListener('abort', onDeadlineAbort);
+    cancelSignal.removeEventListener('abort', onCancelAbort);
   }
 }
 
@@ -434,63 +551,190 @@ function buildGeminiModelConfig(
   return baseConfig;
 }
 
+interface GeminiAttemptSuccess<T> {
+  result: T;
+  modelUsed: string;
+  attemptsDispatched: number;
+  hadAmbiguousPriorAttempt: boolean;
+}
+
+class GeminiCallError extends Error {
+  readonly classified: ClassifiedGeminiError;
+  readonly attemptsDispatched: number;
+
+  constructor(classified: ClassifiedGeminiError, attemptsDispatched: number) {
+    super(classified.safeMessage);
+    this.name = 'GeminiCallError';
+    this.classified = classified;
+    this.attemptsDispatched = attemptsDispatched;
+  }
+}
+
+function classifyCancellationOrGeminiError(
+  err: unknown,
+  isShuttingDown: () => boolean,
+  isClientDisconnected: () => boolean
+): ClassifiedGeminiError {
+  if (isShuttingDown()) {
+    return {
+      httpStatus: 503,
+      errorCode: 'SERVER_SHUTTING_DOWN',
+      safeMessage: 'Server is shutting down cleanly. Please retry shortly.',
+      retryable: true,
+      diagnostic: 'SHUTDOWN_CANCELLED',
+    };
+  }
+  if (isClientDisconnected()) {
+    return {
+      httpStatus: 499,
+      errorCode: 'CLIENT_DISCONNECTED',
+      safeMessage: 'Client closed the connection before the AI request finished.',
+      retryable: false,
+      diagnostic: 'CLIENT_DISCONNECTED',
+    };
+  }
+  return classifyGeminiError(err);
+}
+
+/**
+ * Executes a Gemini generation call with strict cancellation propagation and conservative failover:
+ * - Timeouts (`GEMINI_TIMEOUT`), client disconnects, server shutdown, rate limits (429),
+ *   auth/validation errors (400/401/403), and unknown upstream errors NEVER trigger a second
+ *   automatic billable attempt.
+ * - Confirmed model-configuration errors (`GEMINI_MODEL_NOT_FOUND`, 404) fail over cleanly
+ *   to `GEMINI_FALLBACK_MODEL` reusing the initial reservation (no generation occurred).
+ * - Explicit upstream service unavailability (`GEMINI_UPSTREAM_UNAVAILABLE`, 503/5xx) may fail
+ *   over once ONLY after `onBeforeAmbiguousRetry` atomically reserves budget for the second attempt.
+ */
 async function callGeminiWithSingleRetry<T>(params: {
   requestId: string;
   route: string;
-  req: express.Request;
   deadlineMs: number;
   firstAttemptTimeoutMs: number;
   retryDelayMs: number;
+  cancelSignal: AbortSignal;
+  isShuttingDown: () => boolean;
+  isClientDisconnected: () => boolean;
+  onBeforeAmbiguousRetry?: () => Promise<
+    { allowed: true } | { allowed: false; classified: ClassifiedGeminiError }
+  >;
   executor: (model: string, abortSignal: AbortSignal, timeoutMs: number) => Promise<T>;
-}): Promise<{ result: T; modelUsed: string }> {
-  const { requestId, route, req, executor, deadlineMs, firstAttemptTimeoutMs, retryDelayMs } =
-    params;
+}): Promise<GeminiAttemptSuccess<T>> {
+  const {
+    requestId,
+    route,
+    executor,
+    deadlineMs,
+    firstAttemptTimeoutMs,
+    retryDelayMs,
+    cancelSignal,
+    isShuttingDown,
+    isClientDisconnected,
+    onBeforeAmbiguousRetry,
+  } = params;
   const startedAt = Date.now();
   const deadlineController = new AbortController();
-  const deadlineTimer = setTimeout(() => deadlineController.abort(), deadlineMs);
-  const onClientClose = () => {
-    if (!req.complete) {
-      deadlineController.abort();
-    }
-  };
-  req.on('close', onClientClose);
+  const deadlineTimer = setTimeout(
+    () => deadlineController.abort(new Error(`Gemini deadline exceeded (${deadlineMs}ms)`)),
+    deadlineMs
+  );
+  deadlineTimer.unref?.();
+
+  let attemptsDispatched = 0;
 
   try {
-    try {
-      const result = await runAttemptWithTimeout(
-        firstAttemptTimeoutMs,
-        deadlineController.signal,
-        (sig) => executor(GEMINI_PRIMARY_MODEL, sig, firstAttemptTimeoutMs)
+    if (cancelSignal.aborted || isShuttingDown() || isClientDisconnected()) {
+      const classified = classifyCancellationOrGeminiError(
+        new Error('Cancelled before upstream dispatch'),
+        isShuttingDown,
+        isClientDisconnected
       );
+      throw new GeminiCallError(classified, 0);
+    }
+
+    try {
+      attemptsDispatched = 1;
+      const result = await runAttemptWithTimeout({
+        timeoutMs: firstAttemptTimeoutMs,
+        deadlineSignal: deadlineController.signal,
+        cancelSignal,
+        task: (sig) => executor(GEMINI_PRIMARY_MODEL, sig, firstAttemptTimeoutMs),
+      });
       console.info(
         `[${requestId}] ${route} ok model=${GEMINI_PRIMARY_MODEL} attempt=1 durationMs=${Date.now() - startedAt}`
       );
-      return { result, modelUsed: GEMINI_PRIMARY_MODEL };
+      return {
+        result,
+        modelUsed: GEMINI_PRIMARY_MODEL,
+        attemptsDispatched,
+        hadAmbiguousPriorAttempt: false,
+      };
     } catch (firstErr) {
-      const classified = classifyGeminiError(firstErr);
+      const classified = classifyCancellationOrGeminiError(
+        firstErr,
+        isShuttingDown,
+        isClientDisconnected
+      );
       const firstDurationMs = Date.now() - startedAt;
       console.info(
         `[${requestId}] ${route} attempt=1 status=${classified.errorCode} model=${GEMINI_PRIMARY_MODEL} retryable=${classified.retryable} diagnostic="${classified.diagnostic ?? ''}" durationMs=${firstDurationMs}`
       );
 
+      // NEVER auto-retry on timeout, cancellation, auth/validation error, 429, or ambiguous unknown errors.
+      const isModelNotFound = classified.errorCode === 'GEMINI_MODEL_NOT_FOUND';
+      const isExplicitUpstreamUnavailable = classified.errorCode === 'GEMINI_UPSTREAM_UNAVAILABLE';
       const shouldFailOver =
-        classified.retryable || classified.errorCode === 'GEMINI_MODEL_NOT_FOUND';
+        !cancelSignal.aborted &&
+        !deadlineController.signal.aborted &&
+        !isShuttingDown() &&
+        !isClientDisconnected() &&
+        (isModelNotFound || isExplicitUpstreamUnavailable);
+
       if (!shouldFailOver) {
-        throw classified;
+        throw new GeminiCallError(classified, attemptsDispatched);
       }
 
       const elapsed = Date.now() - startedAt;
       const remainingBeforeWait = deadlineMs - elapsed;
       const minRetryHeadroom = Math.min(2500, Math.floor(deadlineMs * 0.2));
       if (remainingBeforeWait <= retryDelayMs + minRetryHeadroom) {
-        throw classified;
+        throw new GeminiCallError(classified, attemptsDispatched);
       }
 
       const jitterMs =
         retryDelayMs > 0 ? Math.floor(Math.random() * Math.min(250, retryDelayMs)) : 0;
       const delayMs = retryDelayMs + jitterMs;
       if (delayMs > 0) {
-        await sleep(delayMs, deadlineController.signal);
+        try {
+          await sleepWithSignals(delayMs, [deadlineController.signal, cancelSignal]);
+        } catch (sleepErr) {
+          const cancelledClassified = classifyCancellationOrGeminiError(
+            sleepErr,
+            isShuttingDown,
+            isClientDisconnected
+          );
+          throw new GeminiCallError(cancelledClassified, attemptsDispatched);
+        }
+      }
+
+      if (cancelSignal.aborted || deadlineController.signal.aborted || isShuttingDown() || isClientDisconnected()) {
+        const cancelledClassified = classifyCancellationOrGeminiError(
+          new Error('Cancelled before fallback dispatch'),
+          isShuttingDown,
+          isClientDisconnected
+        );
+        throw new GeminiCallError(cancelledClassified, attemptsDispatched);
+      }
+
+      let hadAmbiguousPriorAttempt = false;
+      if (isExplicitUpstreamUnavailable) {
+        hadAmbiguousPriorAttempt = true;
+        if (onBeforeAmbiguousRetry) {
+          const retryReserve = await onBeforeAmbiguousRetry();
+          if (!retryReserve.allowed) {
+            throw new GeminiCallError(retryReserve.classified, attemptsDispatched);
+          }
+        }
       }
 
       const remainingForRetry = Math.max(
@@ -500,27 +744,37 @@ async function callGeminiWithSingleRetry<T>(params: {
       const retryStartedAt = Date.now();
 
       try {
-        const result = await runAttemptWithTimeout(
-          remainingForRetry,
-          deadlineController.signal,
-          (sig) => executor(GEMINI_FALLBACK_MODEL, sig, remainingForRetry)
-        );
+        attemptsDispatched = 2;
+        const result = await runAttemptWithTimeout({
+          timeoutMs: remainingForRetry,
+          deadlineSignal: deadlineController.signal,
+          cancelSignal,
+          task: (sig) => executor(GEMINI_FALLBACK_MODEL, sig, remainingForRetry),
+        });
         console.info(
           `[${requestId}] ${route} ok model=${GEMINI_FALLBACK_MODEL} attempt=2 durationMs=${Date.now() - startedAt}`
         );
-        return { result, modelUsed: GEMINI_FALLBACK_MODEL };
+        return {
+          result,
+          modelUsed: GEMINI_FALLBACK_MODEL,
+          attemptsDispatched,
+          hadAmbiguousPriorAttempt,
+        };
       } catch (secondErr) {
-        const secondClassified = classifyGeminiError(secondErr);
+        const secondClassified = classifyCancellationOrGeminiError(
+          secondErr,
+          isShuttingDown,
+          isClientDisconnected
+        );
         const secondDurationMs = Date.now() - retryStartedAt;
         console.info(
           `[${requestId}] ${route} attempt=2 status=${secondClassified.errorCode} model=${GEMINI_FALLBACK_MODEL} diagnostic="${secondClassified.diagnostic ?? ''}" durationMs=${secondDurationMs}`
         );
-        throw secondClassified;
+        throw new GeminiCallError(secondClassified, attemptsDispatched);
       }
     }
   } finally {
     clearTimeout(deadlineTimer);
-    req.off('close', onClientClose);
   }
 }
 
@@ -550,6 +804,14 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
   const resolveGeminiClient = options.getGeminiClientFn ?? getGeminiClient;
   const nowFn = options.nowFn ?? (() => Date.now());
   const isShuttingDown = options.isShuttingDownFn ?? (() => false);
+  const shutdownSignal = options.shutdownSignal;
+  const activeAiOperations = new Set<Promise<void>>();
+
+  const drainActiveAiOperations = async (): Promise<void> => {
+    while (activeAiOperations.size > 0) {
+      await Promise.allSettled([...activeAiOperations]);
+    }
+  };
 
   const securityStore =
     options.securityStore ??
@@ -557,6 +819,7 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
       isProduction: config.isProduction,
       redisUrl: config.redisUrl,
       devMaxTrackedKeys: config.devMaxTrackedKeys,
+      allowEphemeralPreviewStore: config.isAiStudioPreview,
     });
 
   const openMeteoCache =
@@ -653,10 +916,11 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
   app.get('/api/ready', async (_req, res) => {
     const shuttingDown = isShuttingDown();
     const storeAvailable = shuttingDown ? false : await securityStore.isAvailable();
-    const storeModeValid = !config.isProduction || securityStore.mode === 'redis';
+    const strictProdRequirements = config.isProduction && !config.isAiStudioPreview;
+    const storeModeValid = !strictProdRequirements || securityStore.mode === 'redis';
     const sessionSecretValid =
       Boolean(config.sessionSigningSecret) &&
-      (!config.isProduction || !config.sessionSecretEphemeral);
+      (!strictProdRequirements || !config.sessionSecretEphemeral);
     const buildAssetsReady = !config.isProduction || (options.distIndexExists ?? true);
 
     const ready =
@@ -790,13 +1054,33 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
       return;
     }
 
+    // Per-caller disconnect cancellation: stops waiting for this caller without aborting
+    // the shared Open-Meteo single-flight upstream fetch used by other concurrent callers.
+    const callerCancelController = new AbortController();
+    const onAqResClose = () => {
+      if (!res.writableEnded) {
+        callerCancelController.abort(new Error('Client disconnected during air-quality fetch'));
+      }
+    };
+    res.on('close', onAqResClose);
+
     try {
-      const cached = await openMeteoCache.getOrFetch({ lat, lon, cityLabel });
+      const cached = await openMeteoCache.getOrFetch({
+        lat,
+        lon,
+        cityLabel,
+        signal: callerCancelController.signal,
+      });
+      if (res.headersSent || res.writableEnded) return;
       res.setHeader('X-Cache', cached.cacheStatus);
       res.setHeader('X-Cache-Age', String(cached.cacheAgeSeconds));
       res.setHeader('Cache-Control', 'no-store');
       res.json(cached.data);
     } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      if (err instanceof Error && err.name === 'AbortError' && callerCancelController.signal.aborted) {
+        return;
+      }
       if (err instanceof OpenMeteoUpstreamError) {
         res.status(err.httpStatus).json({
           error: err.errorCode,
@@ -808,6 +1092,8 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
         error: 'FETCH_OR_PARSE_ERROR',
         message: 'Unable to fetch live air quality readings from Open-Meteo.',
       });
+    } finally {
+      res.off('close', onAqResClose);
     }
   });
 
@@ -821,421 +1107,627 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
     const requestId = createRequestId();
     const routeLabel = routeName === 'briefing' ? 'POST /api/ai/briefing' : 'POST /api/ai/ask';
 
-    // 1. Origin check (CSRF / cross-site browser abuse protection)
-    if (!isOriginAllowed(req, config, getClientIdentity(res))) {
-      res.status(403).json({
-        error: 'ORIGIN_NOT_ALLOWED',
-        message: 'Request origin is not permitted for AI endpoints.',
-        requestId,
-        retryable: false,
-      });
-      return;
-    }
-
-    // 2. Verify server-issued short-lived anonymous signed session bound to resolved client IP
-    const hashedIp = getHashedIp(res);
-    const rawSessionHeader = req.headers['x-bb-session'];
-    const sessionCheck = verifyAnonymousSession({
-      sessionHeader: typeof rawSessionHeader === 'string' ? rawSessionHeader : undefined,
-      authorizationHeader: req.headers.authorization,
-      secret: config.sessionSigningSecret,
-      clientIpHash: hashedIp,
-      nowMs: nowFn(),
-    });
-
-    if (!sessionCheck.valid) {
-      const status = sessionCheck.code === 'SESSION_SIGNING_UNCONFIGURED' ? 503 : 401;
-      res.status(status).json({
-        error: sessionCheck.code,
-        message: sessionCheck.message,
-        requestId,
-        retryable: sessionCheck.code === 'SESSION_EXPIRED',
-      });
-      return;
-    }
-
-    const hashedSid = hashClientIdentifier(sessionCheck.payload.sid, identifierHashSalt);
-
-    // 3. Distributed fail-closed rate limits (Global + Per-IP + Per-Session Route)
-    const sessionRule =
-      routeName === 'briefing'
-        ? config.rateLimits.aiBriefingPerSession
-        : config.rateLimits.aiAskPerSession;
-
-    try {
-      const globalDecision = await securityStore.checkAndIncrementRateLimit({
-        key: 'bb:rl:ai:global',
-        limit: config.rateLimits.aiGlobal.maxRequests,
-        windowMs: config.rateLimits.aiGlobal.windowMs,
-      });
-      if (!globalDecision.allowed) {
-        applyRateLimitHeaders(res, globalDecision);
-        res.status(429).json({
-          error: 'GLOBAL_RATE_LIMIT_EXCEEDED',
-          message: 'AI service is busy globally. Please wait briefly before retrying.',
-          retryAfterSeconds: globalDecision.retryAfterSeconds,
-          requestId,
-          retryable: true,
-        });
-        return;
+    const sendJsonIfWritable = (status: number, body: Record<string, unknown>): void => {
+      if (!res.headersSent && !res.writableEnded) {
+        if (isShuttingDown() || shutdownSignal?.aborted) {
+          res.setHeader('Connection', 'close');
+        }
+        res.status(status).json(body);
       }
+    };
 
-      const ipDecision = await securityStore.checkAndIncrementRateLimit({
-        key: `bb:rl:ai:ip:${hashedIp}`,
-        limit: config.rateLimits.aiPerIp.maxRequests,
-        windowMs: config.rateLimits.aiPerIp.windowMs,
-      });
-      applyRateLimitHeaders(res, ipDecision);
-      if (!ipDecision.allowed) {
-        res.status(429).json({
-          error: 'RATE_LIMIT_EXCEEDED',
-          message: 'Too many AI requests from this network. Please wait before retrying.',
-          retryAfterSeconds: ipDecision.retryAfterSeconds,
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-
-      const sessionDecision = await securityStore.checkAndIncrementRateLimit({
-        key: `bb:rl:ai:${routeName}:sid:${hashedSid}`,
-        limit: sessionRule.maxRequests,
-        windowMs: sessionRule.windowMs,
-      });
-      applyRateLimitHeaders(res, sessionDecision);
-      if (!sessionDecision.allowed) {
-        res.status(429).json({
-          error: 'SESSION_RATE_LIMIT_EXCEEDED',
-          message: 'Too many AI requests in this session. Please wait before retrying.',
-          retryAfterSeconds: sessionDecision.retryAfterSeconds,
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-    } catch (err) {
-      if (err instanceof SecurityStoreUnavailableError) {
-        // P0-A & P0-C: Strictly FAIL CLOSED for all billable AI endpoints when storage is unavailable
-        res.status(503).json({
-          error: 'SECURITY_STORE_UNAVAILABLE',
-          message:
-            'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-      throw err;
-    }
-
-    // 4. Strictly validate client inputs (explicitly rejecting client-supplied air/risk data)
-    const validation = validateAiRequestBody(req.body, {
-      requireQuestion: routeName === 'ask',
-    });
-    if (!validation.ok) {
-      res.status(400).json({
-        error: validation.errorCode,
-        message: validation.message,
-        requestId,
-        retryable: false,
-      });
-      return;
-    }
-
-    // 5. Verify Gemini API client availability before reserving spending budget
-    const ai = resolveGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'GEMINI_UNAVAILABLE',
-        message: 'Gemini API key is not configured on the server.',
-        requestId,
-        retryable: false,
-      });
-      return;
-    }
-
-    // 6. Reconstruct authoritative air-quality and personal risk context server-side (P1-A)
-    let authoritativeCtx;
-    try {
-      authoritativeCtx = await buildAuthoritativeAiContext({
-        input: validation.value,
-        openMeteoCache,
-        maxInputChars: config.budget.maxInputChars,
-      });
-    } catch (err) {
-      if (err instanceof OpenMeteoUpstreamError) {
-        res.status(err.httpStatus).json({
-          error: err.errorCode,
-          message: err.message,
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-      if (err instanceof Error && err.message === 'AI_INPUT_TOO_LARGE') {
-        res.status(400).json({
-          error: 'AI_INPUT_TOO_LARGE',
-          message: 'Request context exceeds maximum allowed input size.',
-          requestId,
-          retryable: false,
-        });
-        return;
-      }
-      res.status(502).json({
-        error: 'CONTEXT_RECONSTRUCTION_FAILED',
-        message: 'Unable to reconstruct authoritative air-quality context.',
+    // Guard against new billable requests arriving right as shutdown begins
+    if (isShuttingDown() || shutdownSignal?.aborted) {
+      res.setHeader('Connection', 'close');
+      sendJsonIfWritable(503, {
+        error: 'SERVER_SHUTTING_DOWN',
+        message: 'Server is shutting down cleanly. Please retry shortly.',
         requestId,
         retryable: true,
       });
       return;
     }
 
-    // 7. Duplicate-request cooldown per session (blocks rapid repeated identical billable calls)
-    try {
-      const isDuplicate = await securityStore.checkAndSetDuplicateCooldown({
-        key: `bb:dup:${hashedSid}:${routeName}:${authoritativeCtx.requestFingerprint}`,
-        ttlMs: config.budget.duplicateRequestCooldownMs,
-      });
-      if (isDuplicate) {
-        const retryAfter = Math.max(1, Math.ceil(config.budget.duplicateRequestCooldownMs / 1000));
-        res.setHeader('Retry-After', String(retryAfter));
-        res.status(429).json({
-          error: 'DUPLICATE_REQUEST_COOLDOWN',
-          message: 'Identical AI request was just submitted. Please wait a few seconds before retrying.',
-          retryAfterSeconds: retryAfter,
-          requestId,
-          retryable: true,
-        });
-        return;
+    // Track per-request cancellation from BOTH client disconnect (res.close before writableEnded)
+    // and shared server shutdown AbortSignal. Listeners are always removed in the outer finally block.
+    const requestCancelController = new AbortController();
+    let clientDisconnected = false;
+
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        if (!requestCancelController.signal.aborted) {
+          requestCancelController.abort(new Error('Client disconnected before response completed'));
+        }
       }
-    } catch (err) {
-      if (err instanceof SecurityStoreUnavailableError) {
-        res.status(503).json({
-          error: 'SECURITY_STORE_UNAVAILABLE',
-          message: 'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
-          requestId,
-          retryable: true,
-        });
-        return;
+    };
+    const onShutdownAbort = () => {
+      if (!requestCancelController.signal.aborted) {
+        requestCancelController.abort(shutdownSignal?.reason ?? new Error('Server shutting down'));
       }
-      throw err;
+    };
+
+    res.on('close', onResClose);
+    if (shutdownSignal) {
+      if (shutdownSignal.aborted) {
+        onShutdownAbort();
+      } else {
+        shutdownSignal.addEventListener('abort', onShutdownAbort, { once: true });
+      }
     }
 
-    // 8. Acquire per-session and global concurrency slots (with self-healing TTL leases)
-    const sessionConcKey = `bb:conc:sid:${hashedSid}`;
-    const globalConcKey = 'bb:conc:global';
-    let sessionReleaseToken: string | null = null;
-    let globalReleaseToken: string | null = null;
-
     try {
-      const sessSlot = await securityStore.acquireConcurrencySlot({
-        key: sessionConcKey,
-        maxConcurrent: config.budget.maxSessionConcurrency,
-        leaseMs: config.budget.concurrencyLeaseMs,
-      });
-      if (!sessSlot.allowed || !sessSlot.releaseToken) {
-        res.status(429).json({
-          error: 'AI_CONCURRENCY_LIMIT',
-          message: 'Another AI request from this session is already in progress. Please wait.',
-          retryAfterSeconds: 3,
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-      sessionReleaseToken = sessSlot.releaseToken;
-
-      const globalSlot = await securityStore.acquireConcurrencySlot({
-        key: globalConcKey,
-        maxConcurrent: config.budget.maxGlobalConcurrency,
-        leaseMs: config.budget.concurrencyLeaseMs,
-      });
-      if (!globalSlot.allowed || !globalSlot.releaseToken) {
-        res.status(429).json({
-          error: 'AI_CONCURRENCY_LIMIT',
-          message: 'AI service concurrency capacity is temporarily full. Please retry shortly.',
-          retryAfterSeconds: 3,
-          requestId,
-          retryable: true,
-        });
-        return;
-      }
-      globalReleaseToken = globalSlot.releaseToken;
-
-      // 9. Atomic daily & monthly AI spending reservation (P0-A)
-      const reservedUnits =
-        routeName === 'briefing'
-          ? config.budget.briefingReservationUnits
-          : config.budget.askReservationUnits;
-      const budgetKeys = getBudgetKeyDates(new Date(nowFn()));
-
-      const budgetResult = await securityStore.reserveBudget({
-        dailyKey: budgetKeys.dailyKey,
-        monthlyKey: budgetKeys.monthlyKey,
-        units: reservedUnits,
-        dailyLimit: config.budget.dailyLimitUnits,
-        monthlyLimit: config.budget.monthlyLimitUnits,
-        dailyTtlSeconds: budgetKeys.dailyTtlSeconds,
-        monthlyTtlSeconds: budgetKeys.monthlyTtlSeconds,
-      });
-
-      if (!budgetResult.allowed) {
-        console.warn(
-          `[${requestId}] ${routeLabel} blocked reason=${budgetResult.reason} daily=${budgetResult.dailyUsed}/${budgetResult.dailyLimit} monthly=${budgetResult.monthlyUsed}/${budgetResult.monthlyLimit}`
-        );
-        res.status(503).json({
-          error: budgetResult.reason ?? 'AI_BUDGET_EXHAUSTED',
-          message:
-            'AI guidance spending budget has been reached for this period. Local rule-based guidance remains available.',
+      // 1. Origin check (CSRF / cross-site browser abuse protection)
+      if (!isOriginAllowed(req, config, getClientIdentity(res))) {
+        sendJsonIfWritable(403, {
+          error: 'ORIGIN_NOT_ALLOWED',
+          message: 'Request origin is not permitted for AI endpoints.',
           requestId,
           retryable: false,
         });
         return;
       }
 
-      // 10. Invoke Gemini with structured JSON schema & reconcile actual token usage
-      let reconciled = false;
-      try {
-        const { result: response, modelUsed } = await callGeminiWithSingleRetry({
+      // 2. Verify server-issued short-lived anonymous signed session bound to resolved client IP
+      const hashedIp = getHashedIp(res);
+      const rawSessionHeader = req.headers['x-bb-session'];
+      const sessionCheck = verifyAnonymousSession({
+        sessionHeader: typeof rawSessionHeader === 'string' ? rawSessionHeader : undefined,
+        authorizationHeader: req.headers.authorization,
+        secret: config.sessionSigningSecret,
+        clientIpHash: hashedIp,
+        nowMs: nowFn(),
+      });
+
+      if (!sessionCheck.valid) {
+        const status = sessionCheck.code === 'SESSION_SIGNING_UNCONFIGURED' ? 503 : 401;
+        sendJsonIfWritable(status, {
+          error: sessionCheck.code,
+          message: sessionCheck.message,
           requestId,
-          route: routeLabel,
-          req,
-          deadlineMs: config.geminiDeadlineMs,
-          firstAttemptTimeoutMs: config.geminiFirstAttemptTimeoutMs,
-          retryDelayMs: config.geminiRetryDelayMs,
-          executor: (model, abortSignal, timeoutMs) =>
-            ai.models.generateContent({
-              model,
-              contents:
-                routeName === 'briefing'
-                  ? `Generate the JSON air-quality briefing strictly from this authoritative server JSON:\n${authoritativeCtx.serializedContextJson}`
-                  : `Authoritative Context JSON:\n${authoritativeCtx.serializedContextJson}\n<user_question>${authoritativeCtx.question}</user_question>\nReturn valid JSON citing ${authoritativeCtx.air.measurementTimeIstLabel}.`,
-              config: buildGeminiModelConfig(model, {
-                abortSignal,
-                httpOptions: { timeout: timeoutMs },
-                systemInstruction:
-                  routeName === 'briefing' ? SYSTEM_INSTRUCTION_BRIEFING : SYSTEM_INSTRUCTION_QA,
-                responseMimeType: 'application/json',
-                responseSchema:
-                  routeName === 'briefing' ? BRIEFING_RESPONSE_SCHEMA : QA_RESPONSE_SCHEMA,
-              }),
-            }),
+          retryable: sessionCheck.code === 'SESSION_EXPIRED',
         });
+        return;
+      }
 
-        const actualUnits = extractActualUsageUnits(response.usageMetadata, reservedUnits);
-        await securityStore.reconcileBudget({
-          dailyKey: budgetKeys.dailyKey,
-          monthlyKey: budgetKeys.monthlyKey,
-          reservedUnits,
-          actualUnits,
+      const hashedSid = hashClientIdentifier(sessionCheck.payload.sid, identifierHashSalt);
+
+      // 3. Distributed fail-closed rate limits (Global + Per-IP + Per-Session Route)
+      const sessionRule =
+        routeName === 'briefing'
+          ? config.rateLimits.aiBriefingPerSession
+          : config.rateLimits.aiAskPerSession;
+
+      try {
+        const globalDecision = await securityStore.checkAndIncrementRateLimit({
+          key: 'bb:rl:ai:global',
+          limit: config.rateLimits.aiGlobal.maxRequests,
+          windowMs: config.rateLimits.aiGlobal.windowMs,
         });
-        reconciled = true;
-
-        if (routeName === 'briefing') {
-          const parsed = parseAndValidateBriefingOutput(
-            response.text,
-            authoritativeCtx.air.measurementTimeIstLabel
-          );
-          if (!parsed) {
-            console.warn(`[${requestId}] ${routeLabel} schema_validation_failed`);
-            res.status(502).json({
-              error: 'GEMINI_MALFORMED_OUTPUT',
-              message: 'Gemini returned a malformed or incomplete briefing payload. Please retry.',
-              requestId,
-              retryable: true,
-            });
-            return;
-          }
-
-          res.json({
-            source: 'gemini',
-            model: modelUsed,
+        if (!globalDecision.allowed) {
+          applyRateLimitHeaders(res, globalDecision);
+          sendJsonIfWritable(429, {
+            error: 'GLOBAL_RATE_LIMIT_EXCEEDED',
+            message: 'AI service is busy globally. Please wait briefly before retrying.',
+            retryAfterSeconds: globalDecision.retryAfterSeconds,
             requestId,
-            briefing: parsed.briefing,
-            prioritySteps: parsed.prioritySteps,
-            citedTimestampIst: parsed.citedTimestampIst,
-            disclaimer: parsed.disclaimer,
+            retryable: true,
           });
-        } else {
-          const parsed = parseAndValidateQaOutput(
-            response.text,
-            authoritativeCtx.air.measurementTimeIstLabel
-          );
-          if (!parsed) {
-            console.warn(`[${requestId}] ${routeLabel} schema_validation_failed`);
-            res.status(502).json({
-              error: 'GEMINI_EMPTY_OUTPUT',
-              message: 'Gemini returned an empty or malformed answer payload. Please retry.',
-              requestId,
-              retryable: true,
-            });
-            return;
-          }
+          return;
+        }
 
-          res.json({
-            source: 'gemini',
-            model: modelUsed,
+        const ipDecision = await securityStore.checkAndIncrementRateLimit({
+          key: `bb:rl:ai:ip:${hashedIp}`,
+          limit: config.rateLimits.aiPerIp.maxRequests,
+          windowMs: config.rateLimits.aiPerIp.windowMs,
+        });
+        applyRateLimitHeaders(res, ipDecision);
+        if (!ipDecision.allowed) {
+          sendJsonIfWritable(429, {
+            error: 'RATE_LIMIT_EXCEEDED',
+            message: 'Too many AI requests from this network. Please wait before retrying.',
+            retryAfterSeconds: ipDecision.retryAfterSeconds,
             requestId,
-            answer: parsed.answer,
-            citedTimestampIst: parsed.citedTimestampIst,
-            disclaimer: parsed.disclaimer,
+            retryable: true,
           });
+          return;
+        }
+
+        const sessionDecision = await securityStore.checkAndIncrementRateLimit({
+          key: `bb:rl:ai:${routeName}:sid:${hashedSid}`,
+          limit: sessionRule.maxRequests,
+          windowMs: sessionRule.windowMs,
+        });
+        applyRateLimitHeaders(res, sessionDecision);
+        if (!sessionDecision.allowed) {
+          sendJsonIfWritable(429, {
+            error: 'SESSION_RATE_LIMIT_EXCEEDED',
+            message: 'Too many AI requests in this session. Please wait before retrying.',
+            retryAfterSeconds: sessionDecision.retryAfterSeconds,
+            requestId,
+            retryable: true,
+          });
+          return;
         }
       } catch (err) {
-        if (!reconciled) {
-          // Upstream failed without returning usage telemetry: release unused reservation cleanly
-          await securityStore.reconcileBudget({
-            dailyKey: budgetKeys.dailyKey,
-            monthlyKey: budgetKeys.monthlyKey,
-            reservedUnits,
-            actualUnits: 0,
+        if (err instanceof SecurityStoreUnavailableError) {
+          // P0-A & P0-C: Strictly FAIL CLOSED for all billable AI endpoints when storage is unavailable
+          sendJsonIfWritable(503, {
+            error: 'SECURITY_STORE_UNAVAILABLE',
+            message:
+              'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
+            requestId,
+            retryable: true,
           });
+          return;
         }
-        const classified =
-          err && typeof err === 'object' && 'httpStatus' in err && 'errorCode' in err
-            ? (err as ClassifiedGeminiError)
-            : classifyGeminiError(err);
-
-        res.status(classified.httpStatus).json({
-          error: classified.errorCode,
-          message: classified.safeMessage,
-          requestId,
-          retryable: classified.retryable,
-        });
+        throw err;
       }
-    } catch (err) {
-      if (err instanceof SecurityStoreUnavailableError) {
-        res.status(503).json({
-          error: 'SECURITY_STORE_UNAVAILABLE',
-          message: 'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
+
+      // 4. Strictly validate client inputs (explicitly rejecting client-supplied air/risk data)
+      const validation = validateAiRequestBody(req.body, {
+        requireQuestion: routeName === 'ask',
+      });
+      if (!validation.ok) {
+        sendJsonIfWritable(400, {
+          error: validation.errorCode,
+          message: validation.message,
+          requestId,
+          retryable: false,
+        });
+        return;
+      }
+
+      // 5. Verify Gemini API client availability before reserving spending budget
+      const ai = resolveGeminiClient();
+      if (!ai) {
+        sendJsonIfWritable(503, {
+          error: 'GEMINI_UNAVAILABLE',
+          message: 'Gemini API key is not configured on the server.',
+          requestId,
+          retryable: false,
+        });
+        return;
+      }
+
+      // 6. Reconstruct authoritative air-quality and personal risk context server-side (P1-A)
+      let authoritativeCtx;
+      try {
+        authoritativeCtx = await buildAuthoritativeAiContext({
+          input: validation.value,
+          openMeteoCache,
+          maxInputChars: config.budget.maxInputChars,
+          signal: requestCancelController.signal,
+        });
+      } catch (err) {
+        if (isShuttingDown() || shutdownSignal?.aborted) {
+          sendJsonIfWritable(503, {
+            error: 'SERVER_SHUTTING_DOWN',
+            message: 'Server is shutting down cleanly. Please retry shortly.',
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        if (clientDisconnected) {
+          return;
+        }
+        if (err instanceof OpenMeteoUpstreamError) {
+          sendJsonIfWritable(err.httpStatus, {
+            error: err.errorCode,
+            message: err.message,
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        if (err instanceof Error && err.message === 'AI_INPUT_TOO_LARGE') {
+          sendJsonIfWritable(400, {
+            error: 'AI_INPUT_TOO_LARGE',
+            message: 'Request context exceeds maximum allowed input size.',
+            requestId,
+            retryable: false,
+          });
+          return;
+        }
+        sendJsonIfWritable(502, {
+          error: 'CONTEXT_RECONSTRUCTION_FAILED',
+          message: 'Unable to reconstruct authoritative air-quality context.',
           requestId,
           retryable: true,
         });
         return;
       }
-      throw err;
-    } finally {
-      if (globalReleaseToken) {
-        await securityStore.releaseConcurrencySlot({
-          key: globalConcKey,
-          releaseToken: globalReleaseToken,
+
+      // 7. Duplicate-request cooldown per session (blocks rapid repeated identical billable calls)
+      try {
+        const isDuplicate = await securityStore.checkAndSetDuplicateCooldown({
+          key: `bb:dup:${hashedSid}:${routeName}:${authoritativeCtx.requestFingerprint}`,
+          ttlMs: config.budget.duplicateRequestCooldownMs,
         });
+        if (isDuplicate) {
+          const retryAfter = Math.max(1, Math.ceil(config.budget.duplicateRequestCooldownMs / 1000));
+          res.setHeader('Retry-After', String(retryAfter));
+          sendJsonIfWritable(429, {
+            error: 'DUPLICATE_REQUEST_COOLDOWN',
+            message: 'Identical AI request was just submitted. Please wait a few seconds before retrying.',
+            retryAfterSeconds: retryAfter,
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+      } catch (err) {
+        if (err instanceof SecurityStoreUnavailableError) {
+          sendJsonIfWritable(503, {
+            error: 'SECURITY_STORE_UNAVAILABLE',
+            message: 'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        throw err;
       }
-      if (sessionReleaseToken) {
-        await securityStore.releaseConcurrencySlot({
+
+      // 8. Acquire per-session and global concurrency slots (with self-healing TTL leases).
+      // Each acquired slot is guarded by an exactly-once boolean so cleanup never double-releases.
+      const sessionConcKey = `bb:conc:sid:${hashedSid}`;
+      const globalConcKey = 'bb:conc:global';
+      let sessionReleaseToken: string | null = null;
+      let globalReleaseToken: string | null = null;
+      let sessionSlotReleased = false;
+      let globalSlotReleased = false;
+
+      const releaseConcurrencySlotsOnce = async (): Promise<void> => {
+        if (globalReleaseToken && !globalSlotReleased) {
+          globalSlotReleased = true;
+          const tokenToRelease = globalReleaseToken;
+          globalReleaseToken = null;
+          try {
+            await securityStore.releaseConcurrencySlot({
+              key: globalConcKey,
+              releaseToken: tokenToRelease,
+            });
+          } catch {
+            // Lease self-heals at concurrencyLeaseMs; never throw from cleanup
+          }
+        }
+        if (sessionReleaseToken && !sessionSlotReleased) {
+          sessionSlotReleased = true;
+          const tokenToRelease = sessionReleaseToken;
+          sessionReleaseToken = null;
+          try {
+            await securityStore.releaseConcurrencySlot({
+              key: sessionConcKey,
+              releaseToken: tokenToRelease,
+            });
+          } catch {
+            // Lease self-heals at concurrencyLeaseMs; never throw from cleanup
+          }
+        }
+      };
+
+      try {
+        const sessSlot = await securityStore.acquireConcurrencySlot({
           key: sessionConcKey,
-          releaseToken: sessionReleaseToken,
+          maxConcurrent: config.budget.maxSessionConcurrency,
+          leaseMs: config.budget.concurrencyLeaseMs,
         });
+        if (!sessSlot.allowed || !sessSlot.releaseToken) {
+          sendJsonIfWritable(429, {
+            error: 'AI_CONCURRENCY_LIMIT',
+            message: 'Another AI request from this session is already in progress. Please wait.',
+            retryAfterSeconds: 3,
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        sessionReleaseToken = sessSlot.releaseToken;
+
+        const globalSlot = await securityStore.acquireConcurrencySlot({
+          key: globalConcKey,
+          maxConcurrent: config.budget.maxGlobalConcurrency,
+          leaseMs: config.budget.concurrencyLeaseMs,
+        });
+        if (!globalSlot.allowed || !globalSlot.releaseToken) {
+          sendJsonIfWritable(429, {
+            error: 'AI_CONCURRENCY_LIMIT',
+            message: 'AI service concurrency capacity is temporarily full. Please retry shortly.',
+            retryAfterSeconds: 3,
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        globalReleaseToken = globalSlot.releaseToken;
+
+        // Reject before reserving budget if shutdown/disconnect arrived while acquiring slots
+        if (isShuttingDown() || shutdownSignal?.aborted || clientDisconnected) {
+          if (isShuttingDown() || shutdownSignal?.aborted) {
+            sendJsonIfWritable(503, {
+              error: 'SERVER_SHUTTING_DOWN',
+              message: 'Server is shutting down cleanly. Please retry shortly.',
+              requestId,
+              retryable: true,
+            });
+          }
+          return;
+        }
+
+        // 9. Atomic daily & monthly AI spending reservation (P0-A)
+        //
+        // CONSERVATIVE BUDGET ACCOUNTING POLICY:
+        // - Initially reserve `perAttemptUnits` covering the primary Gemini call.
+        // - If Attempt 1 fails with a confirmed 404 model-config error (no generation),
+        //   Attempt 2 on the fallback model reuses this single reservation.
+        // - If Attempt 1 fails ambiguously with 503/5xx and triggers a fallback Attempt 2,
+        //   an additional `perAttemptUnits` is atomically reserved BEFORE Attempt 2 so
+        //   total reserved budget always covers the maximum billable attempts submitted.
+        // - Successful responses reconcile against actual Gemini `usageMetadata` (missing or
+        //   invalid telemetry never reduces accounting below the conservative reservation).
+        // - Any failure AFTER an upstream request was submitted (`attemptsDispatched > 0`)
+        //   conservatively RETAINS the reservation (never resets to 0).
+        // - Reservations are released to 0 ONLY when it is established that ZERO billable
+        //   upstream requests were submitted (`attemptsDispatched === 0`).
+        const perAttemptUnits =
+          routeName === 'briefing'
+            ? config.budget.briefingReservationUnits
+            : config.budget.askReservationUnits;
+        const budgetKeys = getBudgetKeyDates(new Date(nowFn()));
+
+        const budgetResult = await securityStore.reserveBudget({
+          dailyKey: budgetKeys.dailyKey,
+          monthlyKey: budgetKeys.monthlyKey,
+          units: perAttemptUnits,
+          dailyLimit: config.budget.dailyLimitUnits,
+          monthlyLimit: config.budget.monthlyLimitUnits,
+          dailyTtlSeconds: budgetKeys.dailyTtlSeconds,
+          monthlyTtlSeconds: budgetKeys.monthlyTtlSeconds,
+        });
+
+        if (!budgetResult.allowed) {
+          console.warn(
+            `[${requestId}] ${routeLabel} blocked reason=${budgetResult.reason} daily=${budgetResult.dailyUsed}/${budgetResult.dailyLimit} monthly=${budgetResult.monthlyUsed}/${budgetResult.monthlyLimit}`
+          );
+          sendJsonIfWritable(503, {
+            error: budgetResult.reason ?? 'AI_BUDGET_EXHAUSTED',
+            message:
+              'AI guidance spending budget has been reached for this period. Local rule-based guidance remains available.',
+            requestId,
+            retryable: false,
+          });
+          return;
+        }
+
+        let totalReservedUnits = perAttemptUnits;
+        let reconciled = false;
+
+        // 10. Invoke Gemini with structured JSON schema & conservative budget reconciliation
+        try {
+          const {
+            result: response,
+            modelUsed,
+            hadAmbiguousPriorAttempt,
+          } = await callGeminiWithSingleRetry({
+            requestId,
+            route: routeLabel,
+            deadlineMs: config.geminiDeadlineMs,
+            firstAttemptTimeoutMs: config.geminiFirstAttemptTimeoutMs,
+            retryDelayMs: config.geminiRetryDelayMs,
+            cancelSignal: requestCancelController.signal,
+            isShuttingDown: () => isShuttingDown() || Boolean(shutdownSignal?.aborted),
+            isClientDisconnected: () => clientDisconnected,
+            onBeforeAmbiguousRetry: async () => {
+              const retryBudget = await securityStore.reserveBudget({
+                dailyKey: budgetKeys.dailyKey,
+                monthlyKey: budgetKeys.monthlyKey,
+                units: perAttemptUnits,
+                dailyLimit: config.budget.dailyLimitUnits,
+                monthlyLimit: config.budget.monthlyLimitUnits,
+                dailyTtlSeconds: budgetKeys.dailyTtlSeconds,
+                monthlyTtlSeconds: budgetKeys.monthlyTtlSeconds,
+              });
+              if (!retryBudget.allowed) {
+                return {
+                  allowed: false,
+                  classified: {
+                    httpStatus: 503,
+                    errorCode: retryBudget.reason ?? 'AI_BUDGET_EXHAUSTED',
+                    safeMessage:
+                      'AI guidance spending budget has been reached for this period. Local rule-based guidance remains available.',
+                    retryable: false,
+                  },
+                };
+              }
+              totalReservedUnits += perAttemptUnits;
+              return { allowed: true };
+            },
+            executor: (model, abortSignal, timeoutMs) =>
+              ai.models.generateContent({
+                model,
+                contents:
+                  routeName === 'briefing'
+                    ? `Generate the JSON air-quality briefing strictly from this authoritative server JSON:\n${authoritativeCtx.serializedContextJson}`
+                    : `Authoritative Context JSON:\n${authoritativeCtx.serializedContextJson}\n<user_question>${authoritativeCtx.question}</user_question>\nReturn valid JSON citing ${authoritativeCtx.air.measurementTimeIstLabel}.`,
+                config: buildGeminiModelConfig(model, {
+                  abortSignal,
+                  httpOptions: { timeout: timeoutMs },
+                  systemInstruction:
+                    routeName === 'briefing' ? SYSTEM_INSTRUCTION_BRIEFING : SYSTEM_INSTRUCTION_QA,
+                  responseMimeType: 'application/json',
+                  responseSchema:
+                    routeName === 'briefing' ? BRIEFING_RESPONSE_SCHEMA : QA_RESPONSE_SCHEMA,
+                }),
+              }),
+          });
+
+          const attemptActualUnits = extractActualUsageUnits(
+            response.usageMetadata,
+            perAttemptUnits
+          );
+          // Retain Attempt 1's conservative reservation if Attempt 1 failed ambiguously (503/5xx)
+          const totalActualUnits = hadAmbiguousPriorAttempt
+            ? perAttemptUnits + attemptActualUnits
+            : attemptActualUnits;
+
+          await securityStore.reconcileBudget({
+            dailyKey: budgetKeys.dailyKey,
+            monthlyKey: budgetKeys.monthlyKey,
+            reservedUnits: totalReservedUnits,
+            actualUnits: totalActualUnits,
+          });
+          reconciled = true;
+
+          if (routeName === 'briefing') {
+            const parsed = parseAndValidateBriefingOutput(
+              response.text,
+              authoritativeCtx.air.measurementTimeIstLabel
+            );
+            if (!parsed) {
+              console.warn(`[${requestId}] ${routeLabel} schema_validation_failed`);
+              sendJsonIfWritable(502, {
+                error: 'GEMINI_MALFORMED_OUTPUT',
+                message: 'Gemini returned a malformed or incomplete briefing payload. Please retry.',
+                requestId,
+                retryable: true,
+              });
+              return;
+            }
+
+            sendJsonIfWritable(200, {
+              source: 'gemini',
+              model: modelUsed,
+              requestId,
+              briefing: parsed.briefing,
+              prioritySteps: parsed.prioritySteps,
+              citedTimestampIst: parsed.citedTimestampIst,
+              disclaimer: parsed.disclaimer,
+            });
+          } else {
+            const parsed = parseAndValidateQaOutput(
+              response.text,
+              authoritativeCtx.air.measurementTimeIstLabel
+            );
+            if (!parsed) {
+              console.warn(`[${requestId}] ${routeLabel} schema_validation_failed`);
+              sendJsonIfWritable(502, {
+                error: 'GEMINI_EMPTY_OUTPUT',
+                message: 'Gemini returned an empty or malformed answer payload. Please retry.',
+                requestId,
+                retryable: true,
+              });
+              return;
+            }
+
+            sendJsonIfWritable(200, {
+              source: 'gemini',
+              model: modelUsed,
+              requestId,
+              answer: parsed.answer,
+              citedTimestampIst: parsed.citedTimestampIst,
+              disclaimer: parsed.disclaimer,
+            });
+          }
+        } catch (err) {
+          const attemptsDispatched = err instanceof GeminiCallError ? err.attemptsDispatched : 1;
+          if (!reconciled) {
+            if (attemptsDispatched === 0) {
+              // Established that ZERO billable upstream requests were submitted: release reservation.
+              await securityStore.reconcileBudget({
+                dailyKey: budgetKeys.dailyKey,
+                monthlyKey: budgetKeys.monthlyKey,
+                reservedUnits: totalReservedUnits,
+                actualUnits: 0,
+              });
+            } else {
+              // Conservative policy: at least one upstream request was submitted, so retain
+              // totalReservedUnits (delta = 0) instead of zeroing out ambiguous usage.
+              await securityStore.reconcileBudget({
+                dailyKey: budgetKeys.dailyKey,
+                monthlyKey: budgetKeys.monthlyKey,
+                reservedUnits: totalReservedUnits,
+                actualUnits: totalReservedUnits,
+              });
+            }
+            reconciled = true;
+          }
+
+          if (err instanceof SecurityStoreUnavailableError) {
+            throw err;
+          }
+
+          const classified =
+            err instanceof GeminiCallError
+              ? err.classified
+              : err && typeof err === 'object' && 'httpStatus' in err && 'errorCode' in err
+                ? (err as ClassifiedGeminiError)
+                : classifyCancellationOrGeminiError(
+                    err,
+                    () => isShuttingDown() || Boolean(shutdownSignal?.aborted),
+                    () => clientDisconnected
+                  );
+
+          if (!clientDisconnected) {
+            sendJsonIfWritable(classified.httpStatus, {
+              error: classified.errorCode,
+              message: classified.safeMessage,
+              requestId,
+              retryable: classified.retryable,
+            });
+          }
+        }
+      } catch (err) {
+        if (err instanceof SecurityStoreUnavailableError) {
+          sendJsonIfWritable(503, {
+            error: 'SECURITY_STORE_UNAVAILABLE',
+            message: 'AI abuse-protection storage is unavailable. Billable AI requests are paused safely.',
+            requestId,
+            retryable: true,
+          });
+          return;
+        }
+        throw err;
+      } finally {
+        await releaseConcurrencySlotsOnce();
+      }
+    } finally {
+      res.off('close', onResClose);
+      if (shutdownSignal) {
+        shutdownSignal.removeEventListener('abort', onShutdownAbort);
       }
     }
   }
 
+  function dispatchTrackedAiRoute(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+    routeName: 'briefing' | 'ask'
+  ): void {
+    const opPromise: Promise<void> = handleBillableAiRoute({ req, res, routeName })
+      .catch((err) => {
+        if (!res.headersSent && !res.writableEnded) {
+          next(err);
+        } else {
+          console.error(
+            `[server] Unhandled post-response AI error: ${sanitizePlainText((err as Error)?.message, 120)}`
+          );
+        }
+      })
+      .finally(() => {
+        activeAiOperations.delete(opPromise);
+      });
+    activeAiOperations.add(opPromise);
+  }
+
   app.post('/api/ai/briefing', requireJsonContentType, (req, res, next) => {
-    handleBillableAiRoute({ req, res, routeName: 'briefing' }).catch(next);
+    dispatchTrackedAiRoute(req, res, next, 'briefing');
   });
 
   app.post('/api/ai/ask', requireJsonContentType, (req, res, next) => {
-    handleBillableAiRoute({ req, res, routeName: 'ask' }).catch(next);
+    dispatchTrackedAiRoute(req, res, next, 'ask');
   });
 
   // Unknown /api/* routes always return structured 404 JSON rather than SPA HTML
@@ -1301,7 +1793,14 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
     }
   );
 
-  return { app, config, securityStore, openMeteoCache };
+  return {
+    app,
+    config,
+    securityStore,
+    openMeteoCache,
+    activeAiOperations,
+    drainActiveAiOperations,
+  };
 }
 
 export function createApp(options: CreateAppOptions = {}): express.Express {
@@ -1313,10 +1812,12 @@ export interface StartedServerHandle {
   shutdown: (signal: string) => Promise<void>;
   securityStore: SecurityStore;
   config: ServerSecurityConfig;
+  activeAiOperations: ReadonlySet<Promise<void>>;
 }
 
 export async function startServer(options: CreateAppOptions = {}): Promise<StartedServerHandle> {
   let shuttingDown = false;
+  const shutdownController = new AbortController();
   const distPath = path.resolve(__dirname, 'dist');
   const assetsPath = path.join(distPath, 'assets');
   const indexHtmlPath = path.join(distPath, 'index.html');
@@ -1327,8 +1828,16 @@ export async function startServer(options: CreateAppOptions = {}): Promise<Start
     ...options,
     distIndexExists,
     isShuttingDownFn: () => shuttingDown,
+    shutdownSignal: shutdownController.signal,
   });
-  const { app, config, securityStore, openMeteoCache } = bundle;
+  const {
+    app,
+    config,
+    securityStore,
+    openMeteoCache,
+    activeAiOperations,
+    drainActiveAiOperations,
+  } = bundle;
 
   let viteServer: { close: () => Promise<void> } | null = null;
 
@@ -1374,15 +1883,23 @@ export async function startServer(options: CreateAppOptions = {}): Promise<Start
       console.log(
         `BreatheBetter India server listening on http://0.0.0.0:${config.port} (env=${config.nodeEnv}, store=${securityStore.mode}, proxyMode=${config.proxyTrustMode})`
       );
-      if (config.isProduction && securityStore.mode !== 'redis') {
-        console.warn(
-          '[server] WARNING: NODE_ENV=production without REDIS_URL. Billable /api/ai/* routes and /api/ready will fail closed until REDIS_URL is configured.'
-        );
-      }
-      if (config.isProduction && (!config.sessionSigningSecret || config.sessionSecretEphemeral)) {
-        console.warn(
-          '[server] WARNING: NODE_ENV=production without a >=32-char SESSION_SIGNING_SECRET. /api/session, /api/ai/*, and /api/ready will fail closed.'
-        );
+      if (config.isProduction && config.isAiStudioPreview) {
+        if (config.sessionSecretEphemeral || securityStore.mode !== 'redis') {
+          console.info(
+            '[server] AI Studio managed preview sandbox detected; using ephemeral session signing key and bounded local security store (real Cloud Run deployments still fail closed without SESSION_SIGNING_SECRET and REDIS_URL).'
+          );
+        }
+      } else {
+        if (config.isProduction && securityStore.mode !== 'redis') {
+          console.warn(
+            '[server] WARNING: NODE_ENV=production without REDIS_URL. Billable /api/ai/* routes and /api/ready will fail closed until REDIS_URL is configured.'
+          );
+        }
+        if (config.isProduction && (!config.sessionSigningSecret || config.sessionSecretEphemeral)) {
+          console.warn(
+            '[server] WARNING: NODE_ENV=production without a >=32-char SESSION_SIGNING_SECRET. /api/session, /api/ai/*, and /api/ready will fail closed.'
+          );
+        }
       }
       resolve();
     });
@@ -1395,33 +1912,68 @@ export async function startServer(options: CreateAppOptions = {}): Promise<Start
     shuttingDown = true;
     console.log(`[server] Received ${signal}; draining in-flight requests cleanly...`);
 
+    // Propagate cancellation immediately into all active billable Gemini operations
+    shutdownController.abort(new Error(`Server shutting down (${signal})`));
+
     shutdownPromise = (async () => {
-      const forceTimer = setTimeout(() => {
+      const startedAt = Date.now();
+      const totalBudgetMs = Math.max(50, config.shutdownGraceMs);
+      const shutdownDeadlineAt = startedAt + totalBudgetMs;
+      // Reserve a bounded tail window for cache/vite/store teardown so HTTP + AI draining
+      // never consumes 100% of the termination grace period (no nested additive timers).
+      const cleanupReserveMs = Math.min(1_500, Math.max(25, Math.floor(totalBudgetMs * 0.25)));
+      const drainDeadlineAt = Math.max(startedAt + 25, shutdownDeadlineAt - cleanupReserveMs);
+      const remainingUntil = (deadlineAt: number) => Math.max(0, deadlineAt - Date.now());
+
+      const httpClosePromise = new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+      });
+
+      // Do NOT treat HTTP connection closure as proof that async handler cleanup finished:
+      // explicitly await BOTH HTTP socket closure AND all tracked active AI operations
+      // (including budget reconciliation and concurrency slot release) before closing the store.
+      const aiDrainPromise = drainActiveAiOperations().finally(() => {
+        // Close now-idle keep-alive sockets immediately once active AI handlers finish so
+        // server.close() completes promptly without waiting for the drain deadline.
+        server.closeIdleConnections?.();
+      });
+
+      const drainedInTime = await waitWithDeadline(
+        Promise.allSettled([httpClosePromise, aiDrainPromise]),
+        remainingUntil(drainDeadlineAt)
+      );
+
+      if (!drainedInTime) {
         console.warn(
-          `[server] Shutdown grace period (${config.shutdownGraceMs}ms) elapsed; force-closing remaining connections.`
+          `[server] Shutdown drain deadline (${totalBudgetMs}ms total budget) reached with ${activeAiOperations.size} active AI operation(s); force-closing remaining connections.`
         );
         server.closeAllConnections?.();
-      }, config.shutdownGraceMs);
-      forceTimer.unref();
-
-      try {
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-          server.closeIdleConnections?.();
-        });
-      } finally {
-        clearTimeout(forceTimer);
+        // Give force-closed handlers a brief micro-window within remaining budget to finish cleanup
+        await waitWithDeadline(
+          Promise.allSettled([httpClosePromise, drainActiveAiOperations()]),
+          Math.min(50, remainingUntil(shutdownDeadlineAt))
+        );
       }
 
       openMeteoCache.clear();
+
       if (viteServer) {
-        try {
-          await viteServer.close();
-        } catch {
-          // ignore Vite close errors during shutdown
-        }
+        await waitWithDeadline(
+          viteServer.close().catch(() => {
+            // ignore Vite close errors during shutdown
+          }),
+          remainingUntil(shutdownDeadlineAt)
+        );
       }
-      await securityStore.close();
+
+      await waitWithDeadline(
+        securityStore.close().catch(() => {
+          // ignore store close errors during bounded shutdown
+        }),
+        Math.max(10, remainingUntil(shutdownDeadlineAt))
+      );
+
       console.log('[server] Graceful shutdown complete.');
     })();
 
@@ -1438,7 +1990,7 @@ export async function startServer(options: CreateAppOptions = {}): Promise<Start
     process.once('SIGINT', () => handleSignal('SIGINT'));
   }
 
-  return { server, shutdown, securityStore, config };
+  return { server, shutdown, securityStore, config, activeAiOperations };
 }
 
 const isDirectExecution =

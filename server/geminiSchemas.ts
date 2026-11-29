@@ -180,8 +180,12 @@ export interface GeminiUsageMetadata {
 
 /**
  * Extracts actual token-equivalent usage units from Gemini response metadata.
- * Falls back conservatively to reservedUnits if usageMetadata is absent or non-positive
- * so missing telemetry never undercounts spending.
+ *
+ * Conservative accounting policy:
+ * - Missing, non-object, negative, non-numeric, non-finite, or zero usage metadata MUST NOT
+ *   reduce budget accounting below `conservativeFallbackUnits` (the reserved amount).
+ * - Only strictly positive, finite token counts from Gemini `usageMetadata` are used
+ *   to reconcile actual spending against the reservation.
  */
 export function extractActualUsageUnits(
   usageMetadata: GeminiUsageMetadata | undefined,
@@ -191,32 +195,25 @@ export function extractActualUsageUnits(
     return conservativeFallbackUnits;
   }
 
-  if (
-    typeof usageMetadata.totalTokenCount === 'number' &&
-    Number.isFinite(usageMetadata.totalTokenCount) &&
-    usageMetadata.totalTokenCount > 0
-  ) {
+  const telemetryFields = [
+    usageMetadata.totalTokenCount,
+    usageMetadata.promptTokenCount,
+    usageMetadata.candidatesTokenCount,
+    usageMetadata.thoughtsTokenCount,
+  ];
+  for (const val of telemetryFields) {
+    if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val) || val < 0)) {
+      return conservativeFallbackUnits;
+    }
+  }
+
+  if (typeof usageMetadata.totalTokenCount === 'number' && usageMetadata.totalTokenCount > 0) {
     return Math.ceil(usageMetadata.totalTokenCount);
   }
 
-  const prompt =
-    typeof usageMetadata.promptTokenCount === 'number' &&
-    Number.isFinite(usageMetadata.promptTokenCount) &&
-    usageMetadata.promptTokenCount > 0
-      ? usageMetadata.promptTokenCount
-      : 0;
-  const candidates =
-    typeof usageMetadata.candidatesTokenCount === 'number' &&
-    Number.isFinite(usageMetadata.candidatesTokenCount) &&
-    usageMetadata.candidatesTokenCount > 0
-      ? usageMetadata.candidatesTokenCount
-      : 0;
-  const thoughts =
-    typeof usageMetadata.thoughtsTokenCount === 'number' &&
-    Number.isFinite(usageMetadata.thoughtsTokenCount) &&
-    usageMetadata.thoughtsTokenCount > 0
-      ? usageMetadata.thoughtsTokenCount
-      : 0;
+  const prompt = usageMetadata.promptTokenCount ?? 0;
+  const candidates = usageMetadata.candidatesTokenCount ?? 0;
+  const thoughts = usageMetadata.thoughtsTokenCount ?? 0;
 
   const summed = prompt + candidates + thoughts;
   return summed > 0 ? Math.ceil(summed) : conservativeFallbackUnits;
