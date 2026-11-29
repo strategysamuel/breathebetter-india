@@ -551,6 +551,12 @@ export class LocalAtomicSecurityStore implements SecurityStore {
         if (v <= now) this.cooldowns.delete(k);
       }
     }
+    // Cooldowns are an abuse-control mechanism. Never evict an active entry to
+    // make room: that would let an attacker bypass duplicate-request protection.
+    // Fail closed instead, matching the local rate-limit store's capacity policy.
+    if (this.cooldowns.size >= this.maxTrackedKeys) {
+      throw new SecurityStoreUnavailableError('Duplicate-cooldown store capacity exhausted.');
+    }
     this.cooldowns.set(params.key, now + params.ttlMs);
     return false;
   }

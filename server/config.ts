@@ -187,7 +187,9 @@ export function loadServerConfig(
     parseBoundedInt(env.HTTP_HEADERS_TIMEOUT_MS, 66_000, 6_000, 610_000)
   );
   const requestTimeoutMs = parseBoundedInt(env.HTTP_REQUEST_TIMEOUT_MS, 35_000, 10_000, 120_000);
-  const shutdownGraceMs = parseBoundedInt(env.SHUTDOWN_GRACE_MS, 30_000, 5_000, 120_000);
+  // Cloud Run sends SIGKILL roughly 10 seconds after SIGTERM; leave time for the
+  // process to stop accepting traffic and drain active requests before that limit.
+  const shutdownGraceMs = parseBoundedInt(env.SHUTDOWN_GRACE_MS, 7_500, 5_000, 120_000);
 
   return {
     nodeEnv,
