@@ -100,7 +100,9 @@ export async function fetchLiveAirQuality(city: CityLocation): Promise<Normalize
   return normalizeOpenMeteoResponse(rawJson, city.name, new Date().toISOString());
 }
 
-const AI_CLIENT_TIMEOUT_MS = 28_000;
+// Allow the server's worst-case serial path: Open-Meteo cache miss (8.5s),
+// Gemini deadline (25s), and network/serialization overhead.
+const AI_CLIENT_TIMEOUT_MS = 40_000;
 const SESSION_TIMEOUT_MS = 8_000;
 
 interface ServerErrorPayload {

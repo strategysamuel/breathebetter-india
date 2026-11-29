@@ -657,6 +657,28 @@ describe('P0-C: Distributed Rate Limiting, Fail-Closed Outage & Anti-FIFO Evicti
     );
   });
 
+  it('bounds duplicate cooldown tracking and fails closed while all cooldowns are active', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const store = new LocalAtomicSecurityStore({
+      allowInTest: true,
+      maxTrackedKeys: 2,
+      nowFn: () => fakeNow,
+    });
+
+    assert.equal(await store.checkAndSetDuplicateCooldown({ key: 'dup:A', ttlMs: 10_000 }), false);
+    assert.equal(await store.checkAndSetDuplicateCooldown({ key: 'dup:B', ttlMs: 10_000 }), false);
+    await assert.rejects(
+      () => store.checkAndSetDuplicateCooldown({ key: 'dup:C', ttlMs: 10_000 }),
+      SecurityStoreUnavailableError
+    );
+    // Existing active cooldowns remain in force; capacity pressure cannot bypass them.
+    assert.equal(await store.checkAndSetDuplicateCooldown({ key: 'dup:A', ttlMs: 10_000 }), true);
+
+    fakeNow += 11_000;
+    assert.equal(await store.checkAndSetDuplicateCooldown({ key: 'dup:C', ttlMs: 10_000 }), false);
+    await store.close();
+  });
+
   it('refuses LocalAtomicSecurityStore in NODE_ENV=production without allowInTest and fails closed with UnavailableSecurityStore', async () => {
     const prevEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
