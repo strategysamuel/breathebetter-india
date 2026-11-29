@@ -1,0 +1,14 @@
+node_modules
+dist
+.git
+.aistudio
+.env
+.env.*
+!.env.example
+*.zip
+*.log
+coverage
+.DS_Store
+server.test.ts
+server/__tests__
+src/**/__tests__

@@ -1,0 +1,6 @@
+{
+  "name": "BreatheBetter India",
+  "description": "Urban Air Quality Assistant turning live outdoor air-quality readings into personalized, low-emission daily routines, indoor air controls, and household guidance for Indian cities.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
