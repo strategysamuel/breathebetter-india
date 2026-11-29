@@ -32,8 +32,13 @@ export interface BudgetConfig {
 export interface ServerSecurityConfig {
   nodeEnv: string;
   isProduction: boolean;
-  /** True ONLY inside Google AI Studio's managed ais-dev/ais-pre preview sandboxes */
+  /** True ONLY inside Google AI Studio's managed ais-pre/ais-pub/*.ai.studio preview sandboxes */
   isAiStudioPreview: boolean;
+  /**
+   * When true (STRICT_PRODUCTION_SECURITY=true), production fails closed unless explicit
+   * SESSION_SIGNING_SECRET (>=32 chars) and REDIS_URL are both configured.
+   */
+  strictProductionSecurity: boolean;
   port: number;
 
   // Proxy trust (P0-B)
@@ -170,6 +175,8 @@ export function loadServerConfig(
   const nodeEnv = (env.NODE_ENV || 'development').trim();
   const isProduction = nodeEnv === 'production';
   const isAiStudioPreview = detectAiStudioManagedPreview(env);
+  const strictProductionSecurity =
+    (env.STRICT_PRODUCTION_SECURITY || '').trim().toLowerCase() === 'true';
 
   const port = parseBoundedInt(env.PORT, 3000, 1, 65535);
 
@@ -197,26 +204,29 @@ export function loadServerConfig(
   const hasValidConfiguredSecret =
     rawSessionSecret.length >= 32 && !PLACEHOLDER_SECRETS.has(rawSessionSecret);
 
+  const rawGeminiKey = env.GEMINI_API_KEY?.trim() || '';
+  const hasUsableGeminiKey = rawGeminiKey.length >= 16 && rawGeminiKey !== 'MY_GEMINI_API_KEY';
+
   let sessionSigningSecret: string | null = null;
   let sessionSecretEphemeral = false;
   if (hasValidConfiguredSecret) {
     sessionSigningSecret = rawSessionSecret;
-  } else if (!isProduction || isAiStudioPreview) {
-    // Non-production and AI Studio managed preview sandboxes ONLY.
-    // Real production deployments (isProduction && !isAiStudioPreview) ALWAYS fail closed.
-    const rawGeminiKey = env.GEMINI_API_KEY?.trim() || '';
-    const hasUsableGeminiKey = rawGeminiKey.length >= 16 && rawGeminiKey !== 'MY_GEMINI_API_KEY';
-    if (isAiStudioPreview && hasUsableGeminiKey) {
-      // Domain-separated HMAC-SHA256 derivation ensures consistent session verification across
-      // autoscaled AI Studio preview instances without exposing or reusing GEMINI_API_KEY directly.
-      const scopeId = (env.APP_URL || env.K_SERVICE || 'aistudio-preview').trim();
-      sessionSigningSecret = crypto
-        .createHmac('sha256', rawGeminiKey)
-        .update(`bb:aistudio-preview:session:v1:${scopeId}`)
-        .digest('hex');
-    } else {
-      sessionSigningSecret = crypto.randomBytes(32).toString('hex');
-    }
+  } else if (!isProduction) {
+    sessionSigningSecret = crypto.randomBytes(32).toString('hex');
+    sessionSecretEphemeral = true;
+  } else if (!strictProductionSecurity && hasUsableGeminiKey) {
+    // One-click AI Studio Publish (*.ai.studio / Cloud Run) injects GEMINI_API_KEY without
+    // SESSION_SIGNING_SECRET. Derive a 256-bit domain-separated HMAC-SHA256 signing key so
+    // autoscaled instances verify each other's session tokens consistently without reusing
+    // GEMINI_API_KEY directly. Setting STRICT_PRODUCTION_SECURITY=true disables this fallback.
+    const scopeId = (env.K_SERVICE || env.APP_URL || 'breathebetter-india').trim();
+    sessionSigningSecret = crypto
+      .createHmac('sha256', rawGeminiKey)
+      .update(`bb:derived-session-signing:v1:${scopeId}`)
+      .digest('hex');
+    sessionSecretEphemeral = true;
+  } else if (!strictProductionSecurity && isAiStudioPreview) {
+    sessionSigningSecret = crypto.randomBytes(32).toString('hex');
     sessionSecretEphemeral = true;
   }
 
@@ -259,6 +269,7 @@ export function loadServerConfig(
     nodeEnv,
     isProduction,
     isAiStudioPreview,
+    strictProductionSecurity,
     port,
     proxyTrustMode,
     trustedProxyCidrs,

@@ -2220,19 +2220,27 @@ describe('PR #1 Round 2: Active AI Lifecycle, Cancellation, Accounting & Open-Me
     }
   });
 
-  it('11. enables ephemeral session/store in AI Studio ais-pre-* shared preview while keeping real Cloud Run production strictly fail-closed', async () => {
-    const previewConfig = loadServerConfig({
+  it('11. supports zero-config AI Studio Publish (NODE_ENV=production + GEMINI_API_KEY) while enforcing fail-closed mode under STRICT_PRODUCTION_SECURITY=true', async () => {
+    // 11a. Zero-config AI Studio Publish (only NODE_ENV=production + GEMINI_API_KEY + K_SERVICE set)
+    const publishEnv = {
       NODE_ENV: 'production',
-      K_SERVICE: 'ais-pre-gnsycgjf2s5rvkkoogtbmp',
-      APP_URL: 'https://ais-pre-gnsycgjf2s5rvkkoogtbmp-374374906811.asia-southeast1.run.app',
-    });
-    assert.equal(previewConfig.isProduction, true);
-    assert.equal(previewConfig.isAiStudioPreview, true);
-    assert.ok(previewConfig.sessionSigningSecret && previewConfig.sessionSigningSecret.length >= 64);
-    assert.equal(previewConfig.sessionSecretEphemeral, true);
+      K_SERVICE: 'breathebetter-india',
+      GEMINI_API_KEY: 'test-gemini-key-with-sufficient-entropy-123456',
+    };
+    const publishedCfgA = loadServerConfig(publishEnv);
+    const publishedCfgB = loadServerConfig(publishEnv);
+    assert.equal(publishedCfgA.isProduction, true);
+    assert.equal(publishedCfgA.strictProductionSecurity, false);
+    assert.ok(publishedCfgA.sessionSigningSecret && publishedCfgA.sessionSigningSecret.length === 64);
+    assert.equal(
+      publishedCfgA.sessionSigningSecret,
+      publishedCfgB.sessionSigningSecret,
+      'Autoscaled instances must derive identical HMAC session signing keys'
+    );
+    assert.notEqual(publishedCfgA.sessionSigningSecret, publishEnv.GEMINI_API_KEY);
 
-    const { app: previewApp, securityStore: previewStore } = createAppBundle({
-      config: previewConfig,
+    const { app: publishedApp, securityStore: publishedStore } = createAppBundle({
+      config: publishedCfgA,
       distIndexExists: true,
       getGeminiClientFn: () => ({
         models: {
@@ -2243,75 +2251,53 @@ describe('PR #1 Round 2: Active AI Lifecycle, Cancellation, Accounting & Open-Me
         },
       }),
     });
-    assert.equal(previewStore.mode, 'dev_memory');
+    assert.equal(publishedStore.mode, 'dev_memory');
 
-    const { server: previewServer, baseUrl: previewUrl } = await listenApp(previewApp);
+    const { server: publishedServer, baseUrl: publishedUrl } = await listenApp(publishedApp);
     try {
-      const readyRes = await fetch(`${previewUrl}/api/ready`);
+      const readyRes = await fetch(`${publishedUrl}/api/ready`);
       assert.equal(readyRes.status, 200);
 
-      const token = await issueSession(previewUrl, {
-        Origin: 'https://ais-pre-gnsycgjf2s5rvkkoogtbmp-374374906811.asia-southeast1.run.app',
-      });
-      const aiRes = await fetch(`${previewUrl}/api/ai/briefing`, {
+      const token = await issueSession(publishedUrl);
+      const aiRes = await fetch(`${publishedUrl}/api/ai/briefing`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-BB-Session': token,
-          Origin: 'https://ais-pre-gnsycgjf2s5rvkkoogtbmp-374374906811.asia-southeast1.run.app',
         },
         body: JSON.stringify(validAiPayload({ isDemoData: true })),
       });
       assert.equal(aiRes.status, 200);
     } finally {
-      await closeServer(previewServer);
-      await previewStore.close();
+      await closeServer(publishedServer);
+      await publishedStore.close();
     }
 
-    // Also verify *.ai.studio managed hosting (e.g. https://breathebetter-india.ai.studio)
-    // derives a consistent 64-char HMAC session signing key across multiple instances
-    const aiStudioHostEnv = {
+    // 11b. Production without GEMINI_API_KEY or SESSION_SIGNING_SECRET still fails closed on session signing
+    const noKeysProdConfig = loadServerConfig({
       NODE_ENV: 'production',
-      APP_URL: 'https://breathebetter-india.ai.studio',
-      GEMINI_API_KEY: 'test-gemini-key-with-sufficient-entropy-123456',
-    };
-    const hostedCfgA = loadServerConfig(aiStudioHostEnv);
-    const hostedCfgB = loadServerConfig(aiStudioHostEnv);
-    assert.equal(hostedCfgA.isAiStudioPreview, true);
-    assert.ok(hostedCfgA.sessionSigningSecret && hostedCfgA.sessionSigningSecret.length === 64);
-    assert.equal(
-      hostedCfgA.sessionSigningSecret,
-      hostedCfgB.sessionSigningSecret,
-      'Autoscaled *.ai.studio instances must derive identical session signing keys'
-    );
-    assert.notEqual(hostedCfgA.sessionSigningSecret, aiStudioHostEnv.GEMINI_API_KEY);
+      K_SERVICE: 'breathebetter-india',
+    });
+    assert.equal(noKeysProdConfig.sessionSigningSecret, null);
 
-    // Real Cloud Run production service MUST remain strictly fail-closed even with GEMINI_API_KEY set
-    const realProdConfig = loadServerConfig({
+    // 11c. STRICT_PRODUCTION_SECURITY=true MUST fail closed even when GEMINI_API_KEY is present
+    const strictProdConfig = loadServerConfig({
       NODE_ENV: 'production',
+      STRICT_PRODUCTION_SECURITY: 'true',
       K_SERVICE: 'breathebetter-india',
       APP_URL: 'https://breathebetter-india-374374906811.asia-southeast1.run.app',
       GEMINI_API_KEY: 'test-gemini-key-with-sufficient-entropy-123456',
     });
-    assert.equal(realProdConfig.isProduction, true);
-    assert.equal(realProdConfig.isAiStudioPreview, false);
-    assert.equal(realProdConfig.sessionSigningSecret, null);
+    assert.equal(strictProdConfig.isProduction, true);
+    assert.equal(strictProdConfig.strictProductionSecurity, true);
+    assert.equal(strictProdConfig.sessionSigningSecret, null);
 
-    // Spoofed/partial preview env MUST NOT bypass strict production fail-closed checks
-    const spoofedConfig = loadServerConfig({
-      NODE_ENV: 'production',
-      K_SERVICE: 'ais-pre-gnsycgjf2s5rvkkoogtbmp',
-      APP_URL: 'https://evil.example.com',
-    });
-    assert.equal(spoofedConfig.isAiStudioPreview, false);
-    assert.equal(spoofedConfig.sessionSigningSecret, null);
-
-    const { app: realProdApp, securityStore: realProdStore } = createAppBundle({
-      config: realProdConfig,
+    const { app: strictProdApp, securityStore: strictProdStore } = createAppBundle({
+      config: strictProdConfig,
       distIndexExists: true,
     });
-    assert.equal(realProdStore.mode, 'unavailable');
-    const { server: prodServer, baseUrl: prodUrl } = await listenApp(realProdApp);
+    assert.equal(strictProdStore.mode, 'unavailable');
+    const { server: prodServer, baseUrl: prodUrl } = await listenApp(strictProdApp);
     try {
       const readyRes = await fetch(`${prodUrl}/api/ready`);
       assert.equal(readyRes.status, 503);
@@ -2325,9 +2311,10 @@ describe('PR #1 Round 2: Active AI Lifecycle, Cancellation, Accounting & Open-Me
       assert.equal(aiBody.error, 'SESSION_SIGNING_UNCONFIGURED');
     } finally {
       await closeServer(prodServer);
-      await realProdStore.close();
+      await strictProdStore.close();
     }
   });
 });
+
 
 

@@ -829,6 +829,7 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
       redisUrl: config.redisUrl,
       devMaxTrackedKeys: config.devMaxTrackedKeys,
       allowEphemeralPreviewStore: config.isAiStudioPreview,
+      allowSingleInstanceFallback: !config.strictProductionSecurity,
     });
 
   const openMeteoCache =
@@ -925,7 +926,7 @@ export function createAppBundle(options: CreateAppOptions = {}): CreatedAppBundl
   app.get('/api/ready', async (_req, res) => {
     const shuttingDown = isShuttingDown();
     const storeAvailable = shuttingDown ? false : await securityStore.isAvailable();
-    const strictProdRequirements = config.isProduction && !config.isAiStudioPreview;
+    const strictProdRequirements = config.isProduction && config.strictProductionSecurity;
     const storeModeValid = !strictProdRequirements || securityStore.mode === 'redis';
     const sessionSecretValid =
       Boolean(config.sessionSigningSecret) &&
@@ -1892,21 +1893,21 @@ export async function startServer(options: CreateAppOptions = {}): Promise<Start
       console.log(
         `BreatheBetter India server listening on http://0.0.0.0:${config.port} (env=${config.nodeEnv}, store=${securityStore.mode}, proxyMode=${config.proxyTrustMode})`
       );
-      if (config.isProduction && config.isAiStudioPreview) {
+      if (config.isProduction && !config.strictProductionSecurity) {
         if (config.sessionSecretEphemeral || securityStore.mode !== 'redis') {
           console.info(
-            '[server] AI Studio managed preview sandbox detected; using ephemeral session signing key and bounded local security store (real Cloud Run deployments still fail closed without SESSION_SIGNING_SECRET and REDIS_URL).'
+            '[server] Running in single-instance managed mode (derived HMAC session signing + bounded in-memory security store). For multi-instance Cloud Run production, set SESSION_SIGNING_SECRET, REDIS_URL, and STRICT_PRODUCTION_SECURITY=true.'
           );
         }
       } else {
         if (config.isProduction && securityStore.mode !== 'redis') {
           console.warn(
-            '[server] WARNING: NODE_ENV=production without REDIS_URL. Billable /api/ai/* routes and /api/ready will fail closed until REDIS_URL is configured.'
+            '[server] WARNING: STRICT_PRODUCTION_SECURITY=true without REDIS_URL. Billable /api/ai/* routes and /api/ready will fail closed until REDIS_URL is configured.'
           );
         }
         if (config.isProduction && (!config.sessionSigningSecret || config.sessionSecretEphemeral)) {
           console.warn(
-            '[server] WARNING: NODE_ENV=production without a >=32-char SESSION_SIGNING_SECRET. /api/session, /api/ai/*, and /api/ready will fail closed.'
+            '[server] WARNING: STRICT_PRODUCTION_SECURITY=true without a >=32-char SESSION_SIGNING_SECRET. /api/session, /api/ai/*, and /api/ready will fail closed.'
           );
         }
       }

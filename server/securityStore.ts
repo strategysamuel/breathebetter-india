@@ -705,16 +705,20 @@ export function createSecurityStore(params: {
   redisUrl: string | null;
   devMaxTrackedKeys: number;
   allowEphemeralPreviewStore?: boolean;
+  allowSingleInstanceFallback?: boolean;
 }): SecurityStore {
   if (params.redisUrl) {
     return new RedisSecurityStore(params.redisUrl);
   }
-  if (params.isProduction && !params.allowEphemeralPreviewStore) {
+  const allowLocalFallback = Boolean(
+    params.allowEphemeralPreviewStore || params.allowSingleInstanceFallback
+  );
+  if (params.isProduction && !allowLocalFallback) {
     return new UnavailableSecurityStore();
   }
   return new LocalAtomicSecurityStore({
     maxTrackedKeys: params.devMaxTrackedKeys,
-    allowInManagedPreview: Boolean(params.allowEphemeralPreviewStore),
+    allowInManagedPreview: allowLocalFallback,
   });
 }
 
